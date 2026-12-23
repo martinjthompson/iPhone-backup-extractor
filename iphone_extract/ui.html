@@ -1,0 +1,236 @@
+<!DOCTYPE html>
+<html lang="en-GB">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<title>Notes Extractor</title>
+<style>
+:root { color-scheme: light dark; --line: #8884; --dim: #777; --bad: #b3261e; --sel: #f2b70533; }
+@media (prefers-color-scheme: dark) { :root { --dim: #aaa; --bad: #ff8a80; } }
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body { font: 14px/1.45 -apple-system, system-ui, sans-serif; margin: 0; height: 100vh; display: flex; flex-direction: column; }
+header, footer { display: flex; gap: .6em; align-items: center; padding: .6em 1em; border-bottom: 1px solid var(--line); flex-wrap: wrap; }
+footer { border: 0; border-top: 1px solid var(--line); }
+h1 { font-size: 1.05em; margin: 0; }
+.grow { flex: 1; }
+button, input, select { font: inherit; padding: .3em .7em; }
+main { flex: 1; min-height: 0; }
+#start { padding: 1em; max-width: 50em; overflow: auto; height: 100%; }
+.backup { display: flex; width: 100%; gap: 1em; text-align: left; margin: .4em 0; padding: .7em; align-items: center; }
+.dim { color: var(--dim); }
+.bad { color: var(--bad); }
+#message { padding: .6em 1em; border-bottom: 1px solid var(--line); white-space: pre-wrap; max-height: 40vh; overflow: auto; }
+#browse { display: grid; grid-template-columns: minmax(24em, 3fr) 2fr; height: 100%; }
+#list { overflow: auto; border-right: 1px solid var(--line); }
+table { border-collapse: collapse; width: 100%; }
+th { position: sticky; top: 0; background: Canvas; text-align: left; cursor: pointer; }
+th, td { padding: .35em .6em; border-bottom: 1px solid var(--line); vertical-align: top; }
+td.date { white-space: nowrap; }
+tbody tr { cursor: pointer; }
+tbody tr.current { background: var(--sel); }
+iframe { width: 100%; height: 100%; border: 0; background: #fff; }
+#dest { width: 22em; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Notes Extractor</h1>
+  <button id="back" hidden>Backups</button>
+  <input id="search" type="search" placeholder="Filter by title or folder" aria-label="Filter" hidden>
+  <span class="grow"></span>
+  <button id="quit">Quit</button>
+</header>
+<div id="message" role="status" hidden></div>
+<main>
+  <section id="start">
+    <p>Choose a backup. It is only read, never changed.</p>
+    <div id="backups"></div>
+    <p><label>Backup folder<br><input id="path" size="50"></label>
+      <button id="look">Look here</button> <button id="pick" hidden>Choose…</button></p>
+    <form id="unlock" hidden>
+      <p><label><span id="unlockName"></span><br>
+        <input id="password" type="password" autocomplete="off"></label>
+        <button>Unlock</button></p>
+      <p class="dim">Used on this computer only; not saved.</p>
+    </form>
+  </section>
+  <section id="browse" hidden>
+    <div id="list"><table>
+      <thead><tr><th><input id="all" type="checkbox" aria-label="Select all shown"></th>
+        <th data-sort="title">Title</th><th data-sort="folder">Folder</th>
+        <th data-sort="created">Created</th><th data-sort="modified">Modified</th></tr></thead>
+      <tbody id="rows"></tbody></table></div>
+    <iframe id="preview" sandbox="" title="Note preview"></iframe>
+  </section>
+</main>
+<footer id="actions" hidden>
+  <span id="count"></span><span class="grow"></span>
+  <label>Format <select id="format"><option value="html">HTML</option><option value="markdown">Markdown</option></select></label>
+  <label>Save in <input id="dest"></label> <button id="pickDest" hidden>Choose…</button>
+  <button id="export">Export selected</button>
+</footer>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const token = location.hash.slice(1) || sessionStorage.token || "";
+sessionStorage.token = token;
+history.replaceState(null, "", "/");
+let notes = [], selected = new Set(), current = null, opening = null, sort = "modified", down = true;
+
+async function api(name, body = {}) {
+  let reply;
+  try {
+    reply = await fetch("/api/" + name, {method: "POST", headers: {"X-Token": token}, body: JSON.stringify(body)});
+  } catch { throw new Error("Notes Extractor is not running. Start it again."); }
+  const data = await reply.json();
+  if (data.error) { const e = new Error(data.error); e.type = data.type; throw e; }
+  return data;
+}
+function say(text, bad) {
+  $("message").hidden = !text;
+  $("message").textContent = text || "";
+  $("message").className = bad ? "bad" : "";
+}
+function fail(e) { say(e.message, true); }
+async function busy(button, text, work) {
+  button.disabled = true; say(text);
+  try { await work(); } catch (e) { fail(e); } finally { button.disabled = false; }
+}
+const when = iso => iso ? new Date(iso).toLocaleString([], {dateStyle: "medium", timeStyle: "short"}) : "";
+function el(tag, text, cls) {
+  const e = document.createElement(tag);
+  if (text !== undefined) e.textContent = text;
+  if (cls) e.className = cls;
+  return e;
+}
+
+async function look(path) {
+  $("backups").replaceChildren(); $("unlock").hidden = true;
+  try {
+    const data = await api("backups", {path});
+    $("path").value = data.root;
+    $("pick").hidden = $("pickDest").hidden = !data.mac;
+    if (!$("dest").value) $("dest").value = data.destination;
+    say(data.backups.length ? "" : "No backups in " + data.root);
+    for (const b of data.backups) {
+      const button = el("button", undefined, "backup"), text = el("span");
+      text.append(el("b", b.name), el("br"),
+        el("span", [when(b.date), b.ios && "iOS " + b.ios, b.encrypted ? "Encrypted" : "Not encrypted"].filter(Boolean).join(" · "), "dim"));
+      if (b.problem) text.append(el("br"), el("span", b.problem, "bad"));
+      button.append(text);
+      button.disabled = !!b.problem;
+      button.onclick = () => {
+        if (!b.encrypted) return busy(button, "Reading backup…", () => open(b));
+        opening = b; $("unlock").hidden = false;
+        $("unlockName").textContent = "Backup password for " + b.name;
+        $("password").focus();
+      };
+      $("backups").append(button);
+    }
+  } catch (e) {
+    if (e.type === "AccessDenied")
+      e.message += "\n\nmacOS protects this folder. Either allow Terminal under System Settings > Privacy & Security > Full Disk Access and start again, or copy the backup elsewhere in Finder and choose the copy.";
+    if (!$("path").value) {
+      // Page defaults still apply when the standard folder is missing or protected.
+      $("path").value = path || "";
+      $("pick").hidden = $("pickDest").hidden = !navigator.platform.startsWith("Mac");
+      if (!$("dest").value) $("dest").value = "~/iPhone Notes";
+    }
+    if (path === undefined && e.type === "BackupError") say("There is no standard backup folder on this computer. Enter the folder that holds the backup.");
+    else fail(e);
+  }
+}
+async function open(backup, password) {
+  const data = await api("open", {path: backup.path, password});
+  notes = data.notes; selected = new Set(notes.map(n => n.key));
+  const unread = notes.filter(n => n.status !== "ok");
+  const lines = [...data.warnings];
+  if (unread.length) lines.push(unread.length + " of " + notes.length + " notes cannot be read. They are marked in the list.");
+  say(lines.join("\n"), true);
+  $("preview").srcdoc = ""; current = null;
+  show(true); draw();
+}
+function show(browsing) {
+  for (const id of ["browse", "actions", "back", "search"]) $(id).hidden = !browsing;
+  $("start").hidden = browsing;
+}
+function shown() {
+  const q = $("search").value.toLowerCase();
+  return notes.filter(n => (n.title + " " + n.folder).toLowerCase().includes(q)).sort((a, b) => {
+    const order = sort === "title" || sort === "folder"
+      ? a[sort].localeCompare(b[sort]) : (a[sort] || "").localeCompare(b[sort] || "");
+    return down ? -order : order;
+  });
+}
+function count() {
+  $("count").textContent = selected.size + " of " + notes.length + " selected";
+  $("export").disabled = !selected.size;
+  const list = shown();
+  $("all").checked = list.length > 0 && list.every(n => selected.has(n.key));
+}
+function draw() {
+  $("rows").replaceChildren(...shown().map(n => {
+    const row = el("tr"), box = el("input"), cell = el("td"), title = el("td", n.title);
+    box.type = "checkbox"; box.checked = selected.has(n.key); box.setAttribute("aria-label", "Select " + n.title);
+    box.onclick = e => e.stopPropagation();
+    box.onchange = () => { box.checked ? selected.add(n.key) : selected.delete(n.key); count(); };
+    cell.append(box);
+    if (n.pinned) title.append(el("span", " · pinned", "dim"));
+    if (n.deleting) title.append(el("span", " · marked for deletion", "dim"));
+    if (n.problem) title.append(el("div", n.problem, "bad"));
+    row.append(cell, title, el("td", n.folder), el("td", when(n.created), "date"), el("td", when(n.modified), "date"));
+    if (current === n.key) row.className = "current";
+    row.onclick = async () => {
+      current = n.key;
+      for (const r of $("rows").children) r.className = "";
+      row.className = "current";
+      $("preview").srcdoc = "";
+      if (n.problem) return;
+      try { const data = await api("preview", {key: n.key}); if (current === n.key) $("preview").srcdoc = data.html; }
+      catch (e) { fail(e); }
+    };
+    return row;
+  }));
+  count();
+}
+
+$("look").onclick = () => look($("path").value);
+$("path").onkeydown = e => { if (e.key === "Enter") look($("path").value); };
+async function choose(then) { try { const {path} = await api("choose"); if (path) then(path); } catch (e) { fail(e); } }
+$("pick").onclick = () => choose(look);
+$("pickDest").onclick = () => choose(p => { $("dest").value = p; });
+$("unlock").onsubmit = e => {
+  e.preventDefault();
+  const password = $("password").value; $("password").value = "";
+  busy(e.submitter || $("unlock").querySelector("button"),
+    "Unlocking. This can take from several seconds to a minute.",
+    () => open(opening, password));
+};
+$("back").onclick = () => { show(false); look($("path").value); };
+$("search").oninput = draw;
+$("all").onchange = () => { for (const n of shown()) $("all").checked ? selected.add(n.key) : selected.delete(n.key); draw(); };
+for (const th of document.querySelectorAll("[data-sort]")) th.onclick = () => {
+  down = sort === th.dataset.sort ? !down : false; sort = th.dataset.sort; draw();
+};
+$("export").onclick = e => busy(e.target, "Exporting…", async () => {
+  const timer = setInterval(async () => {
+    try { const {progress: [done, total]} = await api("progress"); if (total) say("Exporting " + done + " of " + total + "…"); } catch {}
+  }, 700);
+  try {
+    const r = await api("export", {keys: [...selected], destination: $("dest").value, format: $("format").value});
+    clearInterval(timer);
+    const lines = ["Exported " + r.exported + " notes to " + r.folder];
+    if (r.skipped.length) lines.push("", "Not exported (" + r.skipped.length + "):", ...r.skipped.map(s => "– " + s.join(": ")));
+    if (r.incomplete.length) lines.push("", "Attachment problems (" + r.incomplete.length + "):", ...r.incomplete.map(s => "– " + s.join(": ")));
+    say(lines.join("\n"), r.skipped.length + r.incomplete.length > 0);
+    const reveal = el("button", "Open folder");
+    reveal.onclick = () => api("reveal").catch(fail);
+    $("message").append(el("br"), reveal);
+  } finally { clearInterval(timer); }
+});
+$("quit").onclick = async () => { try { await api("quit"); } catch {} document.body.replaceChildren(el("p", "Stopped. You can close this tab.")); };
+look();
+</script>
+</body>
+</html>

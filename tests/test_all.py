@@ -1,0 +1,264 @@
+"""Run with: python3 -m unittest discover tests"""
+
+import glob
+import hashlib
+import http.client
+import io
+import json
+import os
+import sys
+import tempfile
+import threading
+import unittest
+from http.server import ThreadingHTTPServer
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path[:0] = [os.path.dirname(HERE), HERE]
+
+import make_backup
+from iphone_extract import backup as backups, crypto, server
+from iphone_extract.notes import body, export, render
+from iphone_extract.notes.store import NotesStore
+
+PASSWORD = "p\u00e4ss word"
+
+
+def snapshot(folder):
+    result = {}
+    for path in glob.glob(os.path.join(folder, "**"), recursive=True):
+        if os.path.isfile(path):
+            with open(path, "rb") as f:
+                result[path] = (hashlib.sha256(f.read()).digest(), os.stat(path).st_mtime_ns)
+        else:
+            result[path] = os.stat(path).st_mtime_ns
+    return result
+
+
+class Crypto(unittest.TestCase):
+    def test_rfc3394_vector(self):
+        # RFC 3394 section 4.6: 256-bit key data, 256-bit KEK
+        kek = bytes(range(32))
+        data = bytes.fromhex("00112233445566778899AABBCCDDEEFF000102030405060708090A0B0C0D0E0F")
+        wrapped = bytes.fromhex("28C9F404C4B810F4CBCCB35CFB87F8263F5786E2D80ED326"
+                                "CBC7F0E71A99F43BFB988B9B7A02DD21")
+        self.assertEqual(crypto.aes_unwrap(kek, wrapped), data)
+        self.assertEqual(make_backup.aes_encrypt.wrap(kek, data), wrapped)
+        self.assertIsNone(crypto.aes_unwrap(bytes(32), wrapped))
+
+    def test_fips197_vector(self):
+        # FIPS 197 appendix C.3
+        cipher = bytes.fromhex("8ea2b7ca516745bfeafc49904b496089")
+        plain = bytes.fromhex("00112233445566778899aabbccddeeff")
+        self.assertEqual(crypto.aes_ecb_decrypt(bytes(range(32)), cipher), plain)
+
+    def test_cbc_across_chunks(self):
+        key = b"k" * 32
+        for size in (0, 1, 15, 16, 17, 64, 100):
+            plain = os.urandom(size)
+            out = io.BytesIO()
+            crypto.cbc_decrypt_stream(io.BytesIO(make_backup.aes_encrypt.cbc_encrypt(key, plain)),
+                                      out, key, chunk_size=32)
+            self.assertEqual(out.getvalue(), plain)
+
+
+class WithBackup(unittest.TestCase):
+    password = None
+    era = "new"
+
+    @classmethod
+    def setUpClass(cls):
+        cls.temp = tempfile.TemporaryDirectory()
+        cls.root = os.path.join(cls.temp.name, "Backup")
+        cls.path = os.path.join(cls.root, "device")
+        make_backup.build(cls.path, make_backup.sample_files(cls.era), cls.password)
+        cls.before = snapshot(cls.root)
+        cls.backup = backups.Backup(cls.path, cls.password)
+        cls.store = NotesStore(cls.backup)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.store.close()
+        cls.backup.close()
+        cls.temp.cleanup()
+
+
+class Plain(WithBackup):
+    def by_title(self, title):
+        return next(n for n in self.store.notes if n.title == title)
+
+    def test_discovery(self):
+        found = backups.find_backups(self.root)
+        self.assertEqual([(b["name"], b["encrypted"], b["ios"]) for b in found],
+                         [("Test iPhone", self.password is not None, "26.1")])
+        self.assertEqual(backups.find_backups(self.path)[0]["path"], self.path)
+
+    def test_listing(self):
+        self.assertEqual(self.store.warnings, [])
+        self.assertEqual(len(self.store.notes), 12)
+        first = self.by_title("Shopping \U0001F6D2 list")
+        self.assertEqual((first.account, first.folder, first.pinned), ("iCloud", ["Work"], True))
+        self.assertEqual(first.created.isoformat(), "2023-03-08T20:26:50+00:00")
+        self.assertEqual(self.by_title("Attachments").folder, ["Work", "Plans/2024"])
+        self.assertEqual(self.by_title("Title from body").account, "iCloud")
+        self.assertEqual(self.by_title("Orphan body").status, "ok")
+        self.assertEqual(self.by_title("Old style").account, "Gmail")
+        self.assertTrue(self.by_title("../../escape").deleting)
+
+    def test_unreadable_notes_are_reported(self):
+        bad = {n.title: n.status for n in self.store.notes if n.status != "ok"}
+        self.assertEqual(bad, {"Private thoughts": "locked", "Never downloaded": "no body",
+                               "No data row": "no body", "Corrupt": "damaged"})
+
+    def run_export(self, file_format):
+        out = tempfile.TemporaryDirectory()
+        self.addCleanup(out.cleanup)
+        result = export.export(self.backup, self.store, [n.key for n in self.store.notes],
+                               out.name, file_format)
+        files = {}
+        for path in glob.glob(os.path.join(result["folder"], "**"), recursive=True):
+            if os.path.isfile(path):
+                with open(path, "rb") as f:
+                    files[os.path.relpath(path, result["folder"]).replace(os.sep, "/")] = f.read()
+        self.assertEqual(os.listdir(out.name), [os.path.basename(result["folder"])])
+        return result, files
+
+    def test_export_html(self):
+        result, files = self.run_export("html")
+        self.assertEqual(result["exported"], 8)
+        self.assertEqual(len(result["skipped"]), 4)
+        self.assertEqual(sorted(p for p in files if p.endswith(".html")), sorted([
+            "Gmail/Notes/Old style.html",
+            "No account/Bodies without a note record/Orphan body.html",
+            "iCloud/No folder/Title from body.html",
+            "iCloud/Work/-..-escape.html",
+            "iCloud/Work/A-B- -same- title.html",
+            "iCloud/Work/Plans-2024/Attachments.html",
+            "iCloud/Work/Shopping \U0001F6D2 list.html",
+            "iCloud/Work/a-b- -SAME- title (2).html"]))
+        page = files["iCloud/Work/Shopping \U0001F6D2 list.html"].decode()
+        for expected in ("<b>\U0001F34E apples</b> &amp; &lt;pears&gt;", "\u2611 Milk", "\u2610 Eggs",
+                         "<ol><li>One<ol><li>Nested</li></ol></li><li>Two</li></ol>",
+                         'href="https://example.org/a?b=1&amp;c=2"', "<pre>x = 1\ny = 2</pre>",
+                         "<blockquote><p>Quoted</p></blockquote>"):
+            self.assertIn(expected, page)
+        self.assertNotIn("javascript:", page)
+        folder = "iCloud/Work/Plans-2024/Attachments files/"
+        page = files["iCloud/Work/Plans-2024/Attachments.html"].decode()
+        self.assertEqual(files[folder + "Photo #1.png"], make_backup.PNG)
+        self.assertIn('src="Attachments%20files/Photo%20%231.png"', page)
+        self.assertEqual(files[folder + "Report.pdf"], b"%PDF-1.4 sample")
+        self.assertEqual(files[folder + "Doc.rtfd/TXT.rtf"], b"{\\rtf1 hi}")
+        self.assertEqual(files[folder + "Doc.rtfd/img/a.png"], make_backup.PNG)
+        self.assertLess(page.index("page1.jpg"), page.index("page2.jpg"))
+        self.assertEqual(files[folder + "ATT-PREVIEW-1-600x400-0.png"], b"large preview")
+        self.assertIn("<td><p>e &amp; f</p>", page)
+        self.assertIn("#tag", page)
+        problems = [p for _, p in result["incomplete"]]
+        self.assertEqual(len(problems), 2)
+        self.assertIn("exported a preview", problems[0])
+        self.assertIn("record missing", problems[1])
+        report = files["Export report.txt"].decode()
+        for title in ("Private thoughts", "Never downloaded", "No data row", "Corrupt"):
+            self.assertIn(title, report)
+
+    def test_export_markdown(self):
+        _, files = self.run_export("markdown")
+        page = files["iCloud/Work/Shopping \U0001F6D2 list.md"].decode()
+        for expected in ("# Shopping", "**\U0001F34E apples**", "- [x] Milk\n- [ ] Eggs",
+                         "1. One\n    1. Nested\n2. Two", "```\nx = 1\ny = 2\n```", "> Quoted"):
+            self.assertIn(expected, page)
+        page = files["iCloud/Work/Plans-2024/Attachments.md"].decode()
+        self.assertIn("| a\\|b | c |\n| --- | --- |\n| d | e & f |", page)
+        self.assertIn("![Photo #1.png](Attachments%20files/Photo%20%231.png)", page)
+        old = files["Gmail/Notes/Old style.md"].decode()
+        self.assertIn("Old style\nline & two", old)
+        self.assertNotIn("alert", old)
+
+    def test_destination_inside_backup_is_refused(self):
+        with self.assertRaises(backups.BackupError):
+            export.export(self.backup, self.store, [], os.path.join(self.path, "x"))
+
+    def test_backup_is_unchanged(self):
+        self.run_export("html")
+        self.assertEqual(snapshot(self.root), self.before)
+
+
+class PlainOldColumns(Plain):
+    era = "old"
+
+
+class Encrypted(Plain):
+    password = PASSWORD
+
+    def test_wrong_password(self):
+        with self.assertRaises(backups.WrongPassword):
+            backups.Backup(self.path, "nope")
+        with self.assertRaises(backups.PasswordRequired):
+            backups.Backup(self.path)
+
+    def test_temporary_files_are_removed(self):
+        extra = backups.Backup(self.path, self.password)
+        temp = extra._temp
+        self.assertTrue(os.path.isdir(temp))
+        extra.close()
+        self.assertFalse(os.path.exists(temp))
+
+
+class Names(unittest.TestCase):
+    def test_safe_name(self):
+        for text in ("", "...", "/", "a" * 500, "\U0001F600" * 200, "x\ny\0z", "..", None):
+            name = export.safe_name(text)
+            self.assertTrue(name and len(name.encode()) <= 180)
+            self.assertFalse(set(name) & set("/\0\n") or name.startswith("."))
+
+
+class Damage(unittest.TestCase):
+    def test_truncated_and_altered_bodies(self):
+        import gzip
+        raw = gzip.decompress(make_backup.body(("Hello\n", make_backup.style(0)), ("x" * 50,)))
+        for i in range(len(raw)):
+            for bad in (raw[:i], raw[:i] + bytes([raw[i] ^ 0xFF]) + raw[i + 1:]):
+                try:
+                    render.Html(None, None).blocks(body.decode(gzip.compress(bad)))
+                except body.BodyError:
+                    pass
+
+
+class Server(WithBackup):
+    password = PASSWORD
+
+    def test_api(self):
+        app = server.App()
+        http_server = ThreadingHTTPServer(("127.0.0.1", 0), server._handler(app))
+        http_server.daemon_threads = True
+        threading.Thread(target=http_server.serve_forever).start()
+        self.addCleanup(http_server.server_close)
+        self.addCleanup(http_server.shutdown)
+        self.addCleanup(app.close)
+        port = http_server.server_port
+
+        def call(name, request, token=app.token, host=None):
+            connection = http.client.HTTPConnection("127.0.0.1", port)
+            connection.request("POST", "/api/" + name, json.dumps(request),
+                               {"X-Token": token, "Host": host or "127.0.0.1:%d" % port})
+            reply = connection.getresponse()
+            result = reply.status, json.loads(reply.read())
+            connection.close()
+            return result
+
+        self.assertEqual(call("backups", {}, token="wrong")[0], 403)
+        self.assertEqual(call("backups", {}, host="evil.example")[0], 403)
+        self.assertEqual(len(call("backups", {"path": self.root})[1]["backups"]), 1)
+        self.assertEqual(call("open", {"path": self.path})[1]["type"], "PasswordRequired")
+        self.assertEqual(call("open", {"path": self.path, "password": "x"})[1]["type"], "WrongPassword")
+        opened = call("open", {"path": self.path, "password": PASSWORD})[1]
+        self.assertEqual(len(opened["notes"]), 12)
+        note = next(n for n in opened["notes"] if n["title"] == "Attachments")
+        self.assertIn("[Photo #1.png]", call("preview", {"key": note["key"]})[1]["html"])
+        with tempfile.TemporaryDirectory() as out:
+            done = call("export", {"keys": [note["key"]], "destination": out, "format": "html"})[1]
+            self.assertEqual(done["exported"], 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

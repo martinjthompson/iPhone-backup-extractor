@@ -1,0 +1,269 @@
+"""Read-only access to a local iPhone backup (iOS 10 and later).
+
+Files in the backup folder are only ever opened for reading. Databases are
+copied (and decrypted if needed) to a private temporary folder before SQLite
+opens them, so SQLite never touches the backup.
+"""
+
+import datetime
+import hashlib
+import os
+import plistlib
+import re
+import shutil
+import sqlite3
+import struct
+import tempfile
+
+from . import crypto
+
+DEFAULT_ROOT = os.path.expanduser("~/Library/Application Support/MobileSync/Backup")
+
+_FILE_ID = re.compile(r"^[0-9a-f]{40}$")
+_WRAP_PASSPHRASE = 2
+_MAX_ITERATIONS = 20000000
+
+
+class BackupError(Exception):
+    """Message is suitable for showing to the user."""
+
+
+class AccessDenied(BackupError):
+    pass
+
+
+class PasswordRequired(BackupError):
+    pass
+
+
+class WrongPassword(BackupError):
+    pass
+
+
+def _load_plist(path):
+    try:
+        with open(path, "rb") as f:
+            return plistlib.load(f)
+    except PermissionError:
+        raise AccessDenied("macOS refused access to %s" % path)
+    except FileNotFoundError:
+        return {}
+    except Exception:
+        raise BackupError("%s is damaged or not a property list" % os.path.basename(path))
+
+
+def is_backup(path):
+    return os.path.isfile(os.path.join(path, "Manifest.plist"))
+
+
+def describe(path):
+    """Summary of one backup folder, without opening its databases."""
+    info = {"path": path, "name": os.path.basename(path), "ios": "", "date": None,
+            "encrypted": False, "problem": ""}
+    try:
+        manifest = _load_plist(os.path.join(path, "Manifest.plist"))
+    except BackupError as e:
+        info["problem"] = str(e)
+        return info
+    try:
+        extra = _load_plist(os.path.join(path, "Info.plist"))
+    except BackupError:
+        extra = {}
+    lockdown = manifest.get("Lockdown") or {}
+    info["name"] = str(extra.get("Device Name") or lockdown.get("DeviceName") or info["name"])
+    info["ios"] = str(extra.get("Product Version") or lockdown.get("ProductVersion") or "")
+    info["encrypted"] = bool(manifest.get("IsEncrypted"))
+    date = extra.get("Last Backup Date") or manifest.get("Date")
+    if isinstance(date, datetime.datetime):
+        info["date"] = date.replace(tzinfo=datetime.timezone.utc).isoformat()
+    if not os.path.isfile(os.path.join(path, "Manifest.db")):
+        info["problem"] = "No Manifest.db: incomplete, or made before iOS 10"
+    return info
+
+
+def find_backups(root=DEFAULT_ROOT):
+    """Backups in `root`, or `root` itself if it is one. Newest first."""
+    root = os.path.abspath(os.path.expanduser(root))
+    try:
+        names = os.listdir(root)
+    except PermissionError:
+        raise AccessDenied("macOS refused access to %s" % root)
+    except (FileNotFoundError, NotADirectoryError):
+        raise BackupError("No such folder: %s" % root)
+    if is_backup(root):
+        return [describe(root)]
+    found = [describe(os.path.join(root, n)) for n in names if is_backup(os.path.join(root, n))]
+    return sorted(found, key=lambda b: b["date"] or "", reverse=True)
+
+
+class _Keybag:
+    """Class keys from Manifest.plist, unwrapped with the backup password."""
+
+    def __init__(self, blob):
+        self.attrs = {}
+        self.classes = []
+        self.keys = {}
+        current = None
+        pos = 0
+        seen_uuid = False
+        while pos + 8 <= len(blob):
+            tag = blob[pos:pos + 4]
+            size = struct.unpack(">L", blob[pos + 4:pos + 8])[0]
+            value = blob[pos + 8:pos + 8 + size]
+            pos += 8 + size
+            if tag == b"UUID" and seen_uuid:
+                current = {}
+                self.classes.append(current)
+            elif tag == b"UUID":
+                seen_uuid = True
+            (self.attrs if current is None else current)[tag] = value
+
+    @staticmethod
+    def _number(attrs, tag):
+        value = attrs.get(tag, b"")
+        if len(value) != 4:
+            raise BackupError("Unrecognised keybag: field %s" % tag.decode("ascii", "replace"))
+        return struct.unpack(">L", value)[0]
+
+    def unlock(self, password):
+        rounds1 = self._number(self.attrs, b"DPIC")
+        rounds2 = self._number(self.attrs, b"ITER")
+        if not (0 < rounds1 <= _MAX_ITERATIONS and 0 < rounds2 <= _MAX_ITERATIONS):
+            raise BackupError("Unrecognised keybag: iteration count out of range")
+        key = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"),
+                                  self.attrs[b"DPSL"], rounds1, 32)
+        key = hashlib.pbkdf2_hmac("sha1", key, self.attrs[b"SALT"], rounds2, 32)
+        for entry in self.classes:
+            if b"WPKY" in entry and self._number(entry, b"WRAP") & _WRAP_PASSPHRASE:
+                class_key = crypto.aes_unwrap(key, entry[b"WPKY"])
+                if class_key is None:
+                    raise WrongPassword("The backup password is not correct")
+                self.keys[self._number(entry, b"CLAS")] = class_key
+        if not self.keys:
+            raise BackupError("Unrecognised keybag: no password-protected keys")
+
+    def unwrap(self, blob):
+        """`blob` is a little-endian class number followed by the wrapped key."""
+        class_id = struct.unpack("<L", blob[:4])[0]
+        if class_id not in self.keys:
+            raise BackupError("No key for protection class %d" % class_id)
+        key = crypto.aes_unwrap(self.keys[class_id], blob[4:])
+        if key is None:
+            raise BackupError("File key could not be unwrapped")
+        return key
+
+
+class BackupFile:
+    """One file listed in the backup's manifest."""
+
+    def __init__(self, file_id, domain, path, metadata):
+        self.file_id = file_id
+        self.domain = domain
+        self.path = path
+        self._metadata = metadata
+
+    def encryption_key_blob(self):
+        archive = plistlib.loads(self._metadata)
+        objects = archive["$objects"]
+        root = objects[archive["$top"]["root"].data]
+        ref = root.get("EncryptionKey")
+        return objects[ref.data]["NS.data"] if ref is not None else None
+
+
+class Backup:
+    def __init__(self, path, password=None):
+        self.path = os.path.abspath(path)
+        self._keybag = None
+        self._db = None
+        manifest = _load_plist(os.path.join(self.path, "Manifest.plist"))
+        if not manifest:
+            raise BackupError("Not an iPhone backup folder: %s" % self.path)
+        self.encrypted = bool(manifest.get("IsEncrypted"))
+        if self.encrypted:
+            if not password:
+                raise PasswordRequired("This backup is encrypted")
+            self._keybag = _Keybag(manifest["BackupKeyBag"])
+            self._keybag.unlock(password)
+        self._temp = tempfile.mkdtemp(prefix="iphone-extract-")
+        try:
+            self._open_manifest(manifest)
+        except Exception:
+            self.close()
+            raise
+
+    def _open_manifest(self, manifest):
+        source = os.path.join(self.path, "Manifest.db")
+        target = os.path.join(self._temp, "Manifest.db")
+        if not os.path.isfile(source):
+            raise BackupError("No Manifest.db: incomplete, or made before iOS 10")
+        key = None
+        if self.encrypted and "ManifestKey" in manifest:
+            key = self._keybag.unwrap(manifest["ManifestKey"])
+        self._copy(source, target, key)
+        if key is None and os.path.isfile(source + "-wal"):
+            self._copy(source + "-wal", target + "-wal", None)
+        self._db = sqlite3.connect(target, check_same_thread=False)
+        try:
+            self._db.execute("SELECT fileID, domain, relativePath, flags, file FROM Files LIMIT 1").fetchone()
+        except sqlite3.DatabaseError:
+            raise BackupError("Manifest.db could not be read")
+
+    @staticmethod
+    def _copy(source, target, key):
+        try:
+            with open(source, "rb") as src, open(target, "wb") as dst:
+                if key is None:
+                    shutil.copyfileobj(src, dst, 1 << 20)
+                else:
+                    crypto.cbc_decrypt_stream(src, dst, key)
+        except crypto.CryptoError as e:
+            raise BackupError("%s: %s" % (os.path.basename(source), e))
+        except PermissionError as e:
+            raise AccessDenied("macOS refused access to %s" % e.filename)
+        except FileNotFoundError as e:
+            raise BackupError("Missing file: %s" % e.filename)
+
+    def _query(self, where, args):
+        rows = self._db.execute(
+            "SELECT fileID, domain, relativePath, file FROM Files WHERE flags = 1 AND " + where
+            + " ORDER BY relativePath", args)
+        return [BackupFile(*row) for row in rows]
+
+    def find(self, domain, path):
+        found = self._query("domain = ? AND relativePath = ?", (domain, path))
+        return found[0] if found else None
+
+    def find_prefix(self, domain, prefix):
+        """Files whose path starts with `prefix` (case-sensitive)."""
+        return self._query("domain = ? AND substr(relativePath, 1, ?) = ?",
+                           (domain, len(prefix), prefix))
+
+    def extract(self, entry, target):
+        """Copy a file out of the backup, decrypting it if needed."""
+        if not _FILE_ID.match(entry.file_id):
+            raise BackupError("Invalid file ID in manifest")
+        key = None
+        if self.encrypted:
+            blob = entry.encryption_key_blob()
+            key = self._keybag.unwrap(blob) if blob else None
+        self._copy(os.path.join(self.path, entry.file_id[:2], entry.file_id), target, key)
+
+    def open_database(self, domain, path):
+        """Private copy of an SQLite database, or None if it is not in the backup."""
+        entry = self.find(domain, path)
+        if entry is None:
+            return None
+        target = os.path.join(tempfile.mkdtemp(dir=self._temp), "db.sqlite")
+        self.extract(entry, target)
+        wal = self.find(domain, path + "-wal")
+        if wal is not None:
+            self.extract(wal, target + "-wal")
+        db = sqlite3.connect(target, check_same_thread=False)
+        db.row_factory = sqlite3.Row
+        return db
+
+    def close(self):
+        if self._db is not None:
+            self._db.close()
+            self._db = None
+        shutil.rmtree(self._temp, ignore_errors=True)
