@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Make a synthetic iPhone backup with sample notes.
 
-Usage: python3 tests/make_backup.py FOLDER [PASSWORD]
+Usage: uv run python tests/make_backup.py FOLDER [PASSWORD]
 """
 
 import datetime

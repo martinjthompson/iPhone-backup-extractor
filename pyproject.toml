@@ -1,0 +1,18 @@
+[project]
+name = "notes-extractor"
+version = "0.1.0"
+description = "Export Apple Notes from a local iPhone backup"
+readme = "README.md"
+requires-python = ">=3.9"
+dependencies = []
+
+[project.scripts]
+notes-extractor = "iphone_extract.__main__:main"
+
+[build-system]
+requires = ["uv_build>=0.11.32,<0.15"]
+build-backend = "uv_build"
+
+[tool.uv.build-backend]
+module-name = "iphone_extract"
+module-root = ""

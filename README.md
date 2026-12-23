@@ -2,22 +2,27 @@
 
 Lists and exports Apple Notes from a local iPhone backup (iOS 10 or later) made
 by Finder or iTunes. The backup is only read, never changed. Runs on macOS and
-Linux. No third-party packages; nothing to compile.
+Linux. Managed with [uv](https://docs.astral.sh/uv/); no third-party dependencies.
 
-## Run on a Mac
+## Run
 
-1. Check for Python 3.9 or later: `python3 --version`. If macOS offers to
-   install the Command Line Tools, accept (this is not Xcode), or install Python
-   from python.org.
-2. In Terminal:
+1. [Install uv](https://docs.astral.sh/uv/getting-started/installation/):
+   `brew install uv`, or
+
+       curl -LsSf https://astral.sh/uv/install.sh | sh
+
+2. In a terminal:
 
        git clone https://github.com/martinjthompson/iPhone-backup-extractor.git
        cd iPhone-backup-extractor
-       python3 run.py
+       uv run notes-extractor
 
-   A page opens in your browser. Later you can double-click
-   `Notes Extractor.command` instead; macOS may ask you to approve it first.
+   uv finds or downloads Python 3.9 or later. A page opens in your browser. On a
+   Mac, double-clicking `Notes Extractor.command` does the same; macOS may ask
+   you to approve it first.
 3. Pick the backup, unlock it if encrypted, select notes, export.
+
+### Mac: access to backups
 
 macOS protects `~/Library/Application Support/MobileSync/Backup`. If access is
 refused, either:
@@ -26,9 +31,9 @@ refused, either:
   then restart Terminal; or
 - copy the backup folder elsewhere in Finder and choose the copy.
 
-## Run on Linux
+### Linux
 
-`python3 run.py`, then enter the folder that holds the backup. Encrypted backups
+Enter the folder that holds the backup. Encrypted backups
 need OpenSSL's `libcrypto` 1.1 or later.
 
 ## Output
@@ -84,8 +89,8 @@ Notes puts imports in an "Imported Notes" folder. Try one small folder first.
 
 ## Tests
 
-    python3 -m unittest discover tests
-    python3 tests/make_backup.py /tmp/sample-backup [PASSWORD]
+    uv run python -m unittest discover tests
+    uv run python tests/make_backup.py /tmp/sample-backup [PASSWORD]
 
 The first runs the tests, including published AES test vectors against the
 system's AES library. The second makes a sample backup to try.

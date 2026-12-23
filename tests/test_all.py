@@ -1,4 +1,4 @@
-"""Run with: python3 -m unittest discover tests"""
+"""Run with: uv run python -m unittest discover tests"""
 
 import base64
 import glob
