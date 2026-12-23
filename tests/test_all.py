@@ -1,5 +1,6 @@
 """Run with: python3 -m unittest discover tests"""
 
+import base64
 import glob
 import hashlib
 import http.client
@@ -10,13 +11,14 @@ import sys
 import tempfile
 import threading
 import unittest
+import xml.etree.ElementTree as ElementTree
 from http.server import ThreadingHTTPServer
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path[:0] = [os.path.dirname(HERE), HERE]
 
 import make_backup
-from iphone_extract import backup as backups, crypto, server
+from iphone_extract import backup as backups, crypto, pdf, server
 from iphone_extract.notes import body, export, render
 from iphone_extract.notes.store import NotesStore
 
@@ -173,6 +175,62 @@ class Plain(WithBackup):
         old = files["Gmail/Notes/Old style.md"].decode()
         self.assertIn("Old style\nline & two", old)
         self.assertNotIn("alert", old)
+
+    @unittest.skipUnless(pdf.find_browser(), "no Chromium-family browser")
+    def test_export_pdf(self):
+        if os.geteuid() == 0:       # Chrome's sandbox does not run as root
+            pdf.extra_arguments.append("--no-sandbox")
+            self.addCleanup(pdf.extra_arguments.clear)
+        result, files = self.run_export("pdf")
+        self.assertEqual(result["exported"], 8)
+        self.assertEqual(len(result["incomplete"]), 2)
+        pages = [p for p in files if p.endswith(".pdf") and " files/" not in p]
+        self.assertEqual(len(pages), 8)
+        self.assertTrue(all(files[p].startswith(b"%PDF-") for p in pages))
+        self.assertFalse([p for p in files if p.endswith(".html")])
+        self.assertIn("iCloud/Work/Plans-2024/Attachments files/Photo #1.png", files)
+
+    def test_failed_pdf_falls_back_to_html(self):
+        find, pdf.find_browser = pdf.find_browser, lambda: "/bin/false"
+        if not os.path.exists("/bin/false"):
+            pdf.find_browser = lambda: "/usr/bin/false"
+        try:
+            result, files = self.run_export("pdf")
+        finally:
+            pdf.find_browser = find
+        self.assertEqual(result["exported"], 8)
+        self.assertEqual(len([p for p in files if p.endswith(".html")]), 8)
+        self.assertEqual(sum("saved as HTML" in p for _, p in result["incomplete"]), 8)
+
+    def test_export_enex(self):
+        result, files = self.run_export("enex")
+        self.assertEqual(result["exported"], 8)
+        self.assertEqual(len(result["skipped"]), 4)
+        self.assertEqual(sorted(files), sorted([
+            "Export report.txt", "Gmail/Notes.enex", "No account/Bodies without a note record.enex",
+            "iCloud/No folder.enex", "iCloud/Work.enex", "iCloud/Work/Plans-2024.enex"]))
+        notes = {}
+        for path in files:
+            if path.endswith(".enex"):
+                for note in ElementTree.fromstring(files[path]).iter("note"):
+                    content = ElementTree.fromstring(note.findtext("content").encode("utf-8"))
+                    notes[note.findtext("title")] = note, content
+        self.assertEqual(len(notes), 8)
+        note, content = notes["Shopping \U0001F6D2 list"]
+        self.assertEqual(note.findtext("created"), "20230308T202650Z")
+        self.assertEqual([t.get("checked") for t in content.iter("en-todo")], ["true", "false"])
+        self.assertNotIn("Shopping", "".join(content.itertext()))
+        note, content = notes["Attachments"]
+        hashes = {hashlib.md5(base64.b64decode(d.text)).hexdigest() for d in note.iter("data")}
+        self.assertEqual({m.get("hash") for m in content.iter("en-media")}, hashes)
+        self.assertIn("Report.pdf", [n.text for n in note.iter("file-name")])
+        self.assertIn("line & two", "".join(notes["Old style"][1].itertext()))
+
+    def test_pdf_without_browser_is_refused(self):
+        find, pdf.find_browser = pdf.find_browser, lambda: None
+        self.addCleanup(setattr, pdf, "find_browser", find)
+        with self.assertRaises(backups.BackupError):
+            export.export(self.backup, self.store, [], os.path.join(self.root, "..", "x"), "pdf")
 
     def test_destination_inside_backup_is_refused(self):
         with self.assertRaises(backups.BackupError):

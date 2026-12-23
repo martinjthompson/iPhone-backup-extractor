@@ -2,15 +2,18 @@
 
 import datetime
 import os
+import pathlib
 import re
 import unicodedata
 import urllib.parse
 
+from .. import pdf
 from ..backup import BackupError
-from . import body, render
+from . import body, enex, render
 from .store import OK
 
-FORMATS = {"html": render.Html, "markdown": render.Markdown}
+PAGES = {"html": render.Html, "markdown": render.Markdown, "pdf": render.Pdf}
+FORMATS = list(PAGES) + ["enex"]
 
 
 def safe_name(text, fallback="Untitled", limit=80):
@@ -52,6 +55,14 @@ def export(backup, store, keys, destination, file_format="html", progress=lambda
     destination = os.path.abspath(os.path.expanduser(destination))
     if _inside(destination, backup.path):
         raise BackupError("Choose a destination outside the backup folder")
+    if file_format not in FORMATS:
+        raise BackupError("Unknown format: %s" % file_format)
+    browser = None
+    if file_format == "pdf":
+        browser = pdf.find_browser()
+        if browser is None:
+            raise BackupError("PDF export needs Chrome, Chromium, Edge or Brave to be installed. "
+                              "Otherwise, export as HTML and print to PDF from any browser.")
     keys = set(keys)
     notes = [n for n in store.notes if n.key in keys]
     stamp = datetime.datetime.now().strftime("Notes export %Y-%m-%d %H.%M.%S")
@@ -64,28 +75,29 @@ def export(backup, store, keys, destination, file_format="html", progress=lambda
         raise BackupError("Cannot create the export folder: %s" % e)
 
     folders = {}
-    exported, skipped, incomplete = [], [], []
-    for index, note in enumerate(notes):
-        progress(index, len(notes))
-        label = " / ".join([p for p in [note.account] + note.folder if p] + [note.title or "Untitled"])
-        if note.status != OK:
-            skipped.append((label, note.problem))
-            continue
-        try:
-            folder = _folder(root, folders, names, note)
-            problems = _write(backup, store, note, folder, names, FORMATS[file_format])
-        except (OSError, BackupError, body.BodyError) as e:
-            skipped.append((label, str(e)))
-            continue
-        exported.append(label)
-        incomplete += [(label, p) for p in problems]
-    progress(len(notes), len(notes))
+    if file_format == "enex":
+        tool = enex.Writer(backup, store)
+    else:
+        tool = pdf.Printer(browser) if browser else None
+
+    def write(note):
+        parts = [note.account or "No account"] + (note.folder or ["No folder"])
+        if file_format == "enex":
+            return tool.add(note, _enex_path(root, folders, names, parts))
+        return _write(backup, store, note, _folder(root, folders, names, parts), names,
+                      PAGES[file_format], tool)
+
+    try:
+        exported, skipped, incomplete = _export_notes(notes, write, progress)
+    finally:
+        if tool:
+            tool.close()
 
     report = os.path.join(root, "Export report.txt")
     with open(report, "w", encoding="utf-8") as f:
-        f.write("Backup: %s\nExported: %d\nNot exported: %d\nAttachment problems: %d\n"
+        f.write("Backup: %s\nExported: %d\nNot exported: %d\nProblems: %d\n"
                 % (backup.path, len(exported), len(skipped), len(incomplete)))
-        for heading, items in (("NOT EXPORTED", skipped), ("ATTACHMENT PROBLEMS", incomplete)):
+        for heading, items in (("NOT EXPORTED", skipped), ("PROBLEMS", incomplete)):
             if items:
                 f.write("\n%s\n" % heading)
                 f.writelines("- %s: %s\n" % item for item in items)
@@ -96,10 +108,38 @@ def export(backup, store, keys, destination, file_format="html", progress=lambda
             "skipped": [list(s) for s in skipped], "incomplete": [list(i) for i in incomplete]}
 
 
-def _folder(root, folders, names, note):
-    """Output folder for a note: account, then its folder path."""
+def _export_notes(notes, write, progress):
+    exported, skipped, incomplete = [], [], []
+    for index, note in enumerate(notes):
+        progress(index, len(notes))
+        label = " / ".join([p for p in [note.account] + note.folder if p] + [note.title or "Untitled"])
+        if note.status != OK:
+            skipped.append((label, note.problem))
+            continue
+        try:
+            problems = write(note)
+        except (OSError, BackupError, body.BodyError) as e:
+            skipped.append((label, str(e)))
+            continue
+        exported.append(label)
+        incomplete += [(label, p) for p in problems]
+    progress(len(notes), len(notes))
+    return exported, skipped, incomplete
+
+
+def _enex_path(root, folders, names, parts):
+    key = ("enex",), tuple(parts)
+    if key not in folders:
+        parent = _folder(root, folders, names, parts[:-1])
+        folders[key] = os.path.join(
+            parent, names.take(parent, safe_name(parts[-1]), [".enex"]) + ".enex")
+    return folders[key]
+
+
+def _folder(root, folders, names, parts):
+    """Output folder for an account name followed by a folder path."""
     path, key = root, ()
-    for part in [note.account or "No account"] + (note.folder or ["No folder"]):
+    for part in parts:
         key += (part,)
         if key not in folders:
             folders[key] = os.path.join(path, names.take(path, safe_name(part), [""]))
@@ -108,8 +148,8 @@ def _folder(root, folders, names, note):
     return path
 
 
-def _write(backup, store, note, folder, names, renderer):
-    stem = names.take(folder, safe_name(note.title), [renderer.extension, " files"])
+def _write(backup, store, note, folder, names, renderer, printer):
+    stem = names.take(folder, safe_name(note.title), [renderer.extension, ".html", " files"])
     files_name = stem + " files"
     files_dir = os.path.join(folder, files_name)
     problems = []
@@ -140,13 +180,26 @@ def _write(backup, store, note, folder, names, renderer):
                 problems.append("%s: %s" % (name, e))
                 placed.append((None, "%s: could not be read" % name, False))
                 continue
-            placed.append((urllib.parse.quote("/".join([files_name] + parts)), name, is_image))
+            href = urllib.parse.quote("/".join([files_name] + parts))
+            if printer and is_image:
+                shown = printer.displayable(target)
+                is_image = shown is not None
+                href = pathlib.Path(shown).as_uri() if shown else href
+            placed.append((href, name, is_image))
         return placed
 
     text = renderer(resolve, place).document(note)
     path = os.path.join(folder, stem + renderer.extension)
-    with open(path, "w", encoding="utf-8", newline="\n") as f:
+    page = os.path.join(folder, stem + ".html") if printer else path
+    with open(page, "w", encoding="utf-8", newline="\n") as f:
         f.write(text)
+    if printer:
+        try:
+            printer.write(page, path)
+            os.remove(page)
+        except pdf.PdfError as e:
+            path = page
+            problems.append("saved as HTML because PDF conversion failed: %s" % e)
     if note.modified:
         try:
             os.utime(path, (note.modified.timestamp(),) * 2)

@@ -33,9 +33,31 @@ need OpenSSL's `libcrypto` 1.1 or later.
 
 ## Output
 
-A new dated folder each time: `Account/Folder/Title.html` (or `.md`), with
-attachments in `Title files/`. `Export report.txt` lists selected notes that
+A new dated folder each time. `Export report.txt` lists selected notes that
 could not be read and attachments that are missing.
+
+| Format | Files | Attachments |
+| --- | --- | --- |
+| HTML | `Account/Folder/Title.html` | in `Title files/`, linked |
+| PDF | `Account/Folder/Title.pdf` (A4) | in `Title files/`; images also shown in the PDF |
+| Markdown | `Account/Folder/Title.md` | in `Title files/`, linked |
+| ENEX | `Account/Folder.enex`, all the folder's notes | inside the file |
+
+PDF needs Chrome, Chromium, Edge or Brave installed. It is run in the background
+with an empty profile, scripts disabled and host names blocked. A note that
+cannot be converted is saved as HTML and reported.
+
+## Import into Notes on another iPhone or Mac
+
+Export as ENEX, which carries text, dates and attachments. ENEX is Evernote's
+export format; [Apple documents](https://support.apple.com/en-gb/102223) importing it.
+
+- iPhone or iPad: send yourself the `.enex` file (AirDrop, iCloud Drive or
+  email), open it in Files or Mail, then Share > Notes.
+- Mac: in Notes, File > Import to Notes. Tick "Preserve folder structure on
+  import" when choosing a folder. With iCloud, the notes sync to the iPhone.
+
+Notes puts imports in an "Imported Notes" folder. Try one small folder first.
 
 ## Limits
 
@@ -43,6 +65,10 @@ could not be read and attachments that are missing.
 - Drawings and scans are exported as the image or PDF that Notes saved, if present.
 - If an attachment's original is absent, the largest preview is exported and reported.
 - Attachments in older-format notes (`notes.sqlite`) are not exported.
+- PDFs name attached files but do not link to them.
+- HEIC and TIFF images appear in PDFs only on macOS; the original is always in `Title files/`.
+- ENEX: older-format notes become plain text. Apple does not say which
+  attachment types, formatting or dates Notes keeps on import.
 - Markdown omits underline, colour and superscript.
 - HEIC photos are copied unchanged; not every browser displays them.
 - iOS 11 and earlier: folder names are not read.
@@ -69,7 +95,8 @@ system's AES library. The second makes a sample backup to try.
 - `iphone_extract/backup.py`: finds, unlocks and reads backups. Knows nothing about Notes.
 - `iphone_extract/crypto.py`: AES through CommonCrypto (macOS) or libcrypto.
 - `iphone_extract/notes/`: database (`store.py`), note format (`body.py`), output
-  (`render.py`, `export.py`).
+  (`render.py`, `enex.py`, `export.py`).
+- `iphone_extract/pdf.py`: HTML to PDF through an installed browser.
 - `iphone_extract/server.py`, `ui.html`: interface.
 
 Another data type would be a new folder beside `notes/`, using `Backup.find`,
@@ -88,6 +115,10 @@ Taken from those sources:
 - note text, styles, tables and galleries. Decoding was also run on the sample
   note bodies published with apple_cloud_notes_parser.
 
+ENEX output was validated against Evernote's published
+[export](http://xml.evernote.com/pub/evernote-export4.dtd) and
+[content](http://xml.evernote.com/pub/enml2.dtd) definitions.
+
 Inferred, not confirmed by a source:
 - identifying notes that have no body through `Z_PRIMARYKEY`;
 - `ZMARKEDFORDELETION` meaning "marked for deletion" (one secondary source);
@@ -97,5 +128,6 @@ Inferred, not confirmed by a source:
 ## Not tested
 
 - A real iPhone backup, encrypted or not.
-- macOS: CommonCrypto, folder permissions, the folder dialog and the `.command` file.
+- Importing the ENEX files into Notes.
+- macOS: PDF export, HEIC conversion, CommonCrypto, folder permissions, the folder dialog and the `.command` file.
 - Backups made on Linux with `idevicebackup2`.

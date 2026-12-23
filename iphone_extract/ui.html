@@ -66,7 +66,7 @@ iframe { width: 100%; height: 100%; border: 0; background: #fff; }
 </main>
 <footer id="actions" hidden>
   <span id="count"></span><span class="grow"></span>
-  <label>Format <select id="format"><option value="html">HTML</option><option value="markdown">Markdown</option></select></label>
+  <label>Format <select id="format"><option value="html">HTML</option><option value="pdf">PDF</option><option value="markdown">Markdown</option><option value="enex">ENEX (import to Notes)</option></select></label>
   <label>Save in <input id="dest"></label> <button id="pickDest" hidden>Choose…</button>
   <button id="export">Export selected</button>
 </footer>
@@ -222,7 +222,7 @@ $("export").onclick = e => busy(e.target, "Exporting…", async () => {
     clearInterval(timer);
     const lines = ["Exported " + r.exported + " notes to " + r.folder];
     if (r.skipped.length) lines.push("", "Not exported (" + r.skipped.length + "):", ...r.skipped.map(s => "– " + s.join(": ")));
-    if (r.incomplete.length) lines.push("", "Attachment problems (" + r.incomplete.length + "):", ...r.incomplete.map(s => "– " + s.join(": ")));
+    if (r.incomplete.length) lines.push("", "Problems (" + r.incomplete.length + "):", ...r.incomplete.map(s => "– " + s.join(": ")));
     say(lines.join("\n"), r.skipped.length + r.incomplete.length > 0);
     const reveal = el("button", "Open folder");
     reveal.onclick = () => api("reveal").catch(fail);

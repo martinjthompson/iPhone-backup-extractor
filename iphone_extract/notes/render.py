@@ -32,6 +32,7 @@ blockquote { border-left: 3px solid #bbb; margin: 0; padding-left: .8em; }
 ul.dash { list-style-type: "\\2013\\00a0\\00a0"; }
 ul.check, li.nest { list-style-type: none; }
 .problem { color: #a40000; }
+@media print { body { max-width: none; margin: 0; padding: 0; } img { max-height: 95vh; } h1, h2, h3 { break-after: avoid; } }
 </style>
 </head>
 <body>
@@ -98,6 +99,8 @@ class _Renderer:
 class Html(_Renderer):
     extension = ".html"
     formatting = ("bold", "italic", "underline", "strike", "script", "colour", "link")
+    line_break = "<br>"
+    lists = body.LISTS
 
     def document(self, note):
         meta = '<p class="meta">%s</p>\n' % html.escape(" \u00b7 ".join(_meta(note)))
@@ -114,7 +117,7 @@ class Html(_Renderer):
 
         for group in _groups(paragraphs):
             p = group[0]
-            if p.style in body.LISTS:
+            if p.style in self.lists:
                 kind = {body.NUMBERED: ("ol", ""), body.DASH: ("ul", "dash"),
                         body.CHECKBOX: ("ul", "check")}.get(p.style, ("ul", ""))
                 depth = p.indent + 1
@@ -125,9 +128,9 @@ class Html(_Renderer):
                     out.append("</li>")
                 while len(stack) < depth:
                     stack.append(kind)
-                    out.append("<%s%s>" % (kind[0], ' class="%s"' % kind[1] if kind[1] else ""))
+                    out.append("<%s%s>" % (kind[0], self._class(kind[1])))
                     if len(stack) < depth:
-                        out.append('<li class="nest">')
+                        out.append("<li%s>" % self._class("nest"))
                 mark = ("\u2611 " if p.done else "\u2610 ") if p.style == body.CHECKBOX else ""
                 out.append("<li>" + mark + self._spans(p.spans))
                 continue
@@ -135,6 +138,9 @@ class Html(_Renderer):
             out.append(self._block(group) + "\n")
         close(0)
         return "".join(out)
+
+    def _class(self, name):
+        return ' class="%s"' % name if name else ""
 
     def _block(self, group):
         p = group[0]
@@ -155,7 +161,7 @@ class Html(_Renderer):
         return "<blockquote>%s</blockquote>" % text if p.quote else text
 
     def _span(self, s):
-        text = html.escape(s.text).replace("\u2028", "<br>")
+        text = html.escape(s.text).replace("\u2028", self.line_break)
         for on, tag in ((s.bold, "b"), (s.italic, "i"), (s.underline, "u"), (s.strike, "s"),
                         (s.script > 0, "sup"), (s.script < 0, "sub")):
             if on:
@@ -173,21 +179,33 @@ class Html(_Renderer):
         elif a.kind == "link":
             shown = html.escape(a.url)
             out = '<a href="%s">%s</a>' % (shown, shown) if _SAFE_LINK.match(a.url) else shown
-        elif a.kind == "table":
+        elif a.kind == "table" and a.table and a.table[0]:
             out = "<table>%s</table>" % "".join(
                 "<tr>%s</tr>" % "".join("<td>%s</td>" % self.blocks(c) for c in row)
                 for row in a.table)
         for href, name, is_image in self._place(a) if a.files else ():
-            name = html.escape(name)
-            if href is None:
-                out += "<div>[%s]</div>" % name
-            elif is_image:
-                out += '<div><a href="%s"><img src="%s" alt="%s"></a></div>' % (href, href, name)
-            else:
-                out += '<div><a href="%s">%s</a></div>' % (href, name)
+            out += "<div>%s</div>" % self._file(href, html.escape(name), is_image)
         if a.problem:
-            out += '<div class="problem">[%s]</div>' % html.escape(a.problem)
+            out += "<div%s>[%s]</div>" % (self._class("problem"), html.escape(a.problem))
         return out
+
+
+    def _file(self, href, name, is_image):
+        if href is None:
+            return "[%s]" % name
+        if is_image:
+            return '<a href="%s"><img src="%s" alt="%s"></a>' % (href, href, name)
+        return '<a href="%s">%s</a>' % (href, name)
+
+
+class Pdf(Html):
+    """HTML for printing: files are named, not linked, as links would not survive a move."""
+    extension = ".pdf"
+
+    def _file(self, href, name, is_image):
+        if href and is_image:
+            return '<img src="%s" alt="%s">' % (href, name)
+        return "[%s]" % name
 
 
 class _TextOnly(HTMLParser):
@@ -215,7 +233,7 @@ class _TextOnly(HTMLParser):
             self.out.append(data)
 
 
-def _html_to_text(source):
+def html_to_text(source):
     parser = _TextOnly()
     parser.feed(source)
     parser.close()
@@ -228,7 +246,7 @@ class Markdown(_Renderer):
 
     def document(self, note):
         if note.html is not None:
-            content = _html_to_text(note.html)
+            content = html_to_text(note.html)
         else:
             content = self.blocks(body.decode(note.blob))
         return "*%s*\n\n%s\n" % (_escape(" \u00b7 ".join(_meta(note))), content)
