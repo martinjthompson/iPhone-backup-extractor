@@ -24,7 +24,8 @@ _CONTENT = ('<?xml version="1.0" encoding="UTF-8" standalone="no"?>\n'
             '<!DOCTYPE en-note SYSTEM "http://xml.evernote.com/pub/enml2.dtd">\n'
             '<en-note>%s</en-note>')
 _NOT_XML = re.compile("[^\t\n\r\u0020-\ud7ff\ue000-\ufffd\U00010000-\U0010ffff]")
-_MIME = {".heic": "image/heic", ".heif": "image/heif", ".m4a": "audio/mp4", ".webp": "image/webp"}
+_MIME = {".heic": "image/heic", ".heif": "image/heif", ".m4a": "audio/mp4", ".webp": "image/webp",
+         ".svg": "image/svg+xml"}
 
 
 def _zulu(date):
@@ -74,8 +75,7 @@ class _Enml(render.Html):
 
 
 class Writer:
-    def __init__(self, backup, store):
-        self._backup = backup
+    def __init__(self, store):
         self._store = store
         self._files = set()
         self._temp = tempfile.mkdtemp(prefix="iphone-extract-enex-")
@@ -97,7 +97,7 @@ class Writer:
             for name, entry, _ in attachment.files:
                 target = os.path.join(self._temp, "file%d" % len(os.listdir(self._temp)))
                 try:
-                    self._backup.extract(entry, target)
+                    self._store.save(entry, target)
                 except BackupError as e:
                     problems.append("%s: %s" % (name, e))
                     placed.append((None, "%s: could not be read" % name, ""))

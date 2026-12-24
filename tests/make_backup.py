@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Make a synthetic iPhone backup with sample notes.
 
-Usage: python3 tests/make_backup.py FOLDER [PASSWORD]
+Usage: uv run python tests/make_backup.py FOLDER [PASSWORD]
 """
 
 import datetime
@@ -121,6 +121,23 @@ def gallery(children):
     return mergeable(objects, ["identity"], ["x"])
 
 
+def older_drawing():
+    """Two strokes in the pre-PencilKit encoding, the second hidden."""
+    points = b"".join(struct.pack("<3f5H2B", 0.0, x, x / 2, 20, 1000, 0, 500, 0, 0, 255)
+                      for x in (10.0, 20.0, 30.0))
+    ink = pb((1, pb((1, 1.0), (2, 0.0), (3, 0.0), (4, 1.0))), (2, "com.apple.ink.pen"))
+    move = pb((1, 1.0), (2, 0.0), (3, 0.0), (4, 1.0), (5, 100.0), (6, 0.0))
+    strokes = [(5, pb((3, 0), (4, 3), (5, points), (9, hidden), (10, move))) for hidden in (0, 1)]
+    return gzip.compress(pb((2, pb((2, 0), (3, pb((1, 1), (4, ink), *strokes))))))
+
+
+def pencilkit_drawing():
+    """Three strokes written by PencilKit."""
+    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "fixtures",
+                           "case06-inks.pkdrawing"), "rb") as f:
+        return f.read()
+
+
 PNG = (b"\x89PNG\r\n\x1a\n" + b"".join(
     struct.pack(">L", len(d)) + k + d + struct.pack(">L", zlib.crc32(k + d)) for k, d in (
         (b"IHDR", struct.pack(">LLBBBBB", 60, 40, 8, 2, 0, 0, 0)),
@@ -194,9 +211,24 @@ def sample_files(era="new"):
     add_note(17, "a/b: \"SAME\" title", body(("Second",)))
     add_note(18, "../../escape", body(("Path test",)), ZMARKEDFORDELETION=1)
     add_note(19, None, body(("\nTitle from body\nmore",)), folder=None)
+    add_note(20, "Drawings without images", body(
+        attached("DRAW-NEW", "com.apple.drawing.2"), ("\n",),
+        attached("DRAW-OLD", "com.apple.drawing"), ("\n",),
+        attached("DRAW-BAD", "com.apple.drawing.2"), ("\n",),
+        attached("DRAW-NONE", "com.apple.drawing.2")), folder=5, **{account: 4})
+    objects += [{"Z_PK": 4, "Z_ENT": 14, "ZNAME": "On My iPhone", "ZIDENTIFIER": "LocalAccount"},
+                {"Z_PK": 5, "Z_ENT": 15, "ZTITLE2": "Notes", "ZOWNER": 4, "ZIDENTIFIER": "F3"}]
     datas.append({"Z_PK": 99, "ZNOTE": 9999, "ZDATA": body(("Orphan body",))})
 
     merged = "ZMERGEABLEDATA1" if new else "ZMERGEABLEDATA"
+    objects += [
+        {"Z_PK": 50, "ZIDENTIFIER": "DRAW-NEW", "ZTYPEUTI": "com.apple.drawing.2", merged: pencilkit_drawing()},
+        {"Z_PK": 51, "ZIDENTIFIER": "DRAW-OLD", "ZTYPEUTI": "com.apple.drawing", merged: older_drawing()},
+        {"Z_PK": 53, "ZIDENTIFIER": "DRAW-NONE", "ZTYPEUTI": "com.apple.drawing.2",
+         "ZSIZEWIDTH": 0.0, "ZSIZEHEIGHT": 0.0,
+         "ZSERVERRECORDDATA": b"private"},
+        {"Z_PK": 52, "ZIDENTIFIER": "DRAW-BAD", "ZTYPEUTI": "com.apple.drawing.2", merged: b"drw?unknown"},
+    ]
     media = {"ZGENERATION1": "1_GEN"} if new else {}
     objects += [
         {"Z_PK": 30, "ZIDENTIFIER": "ATT-IMG", "ZTYPEUTI": "public.png", "ZMEDIA": 40},

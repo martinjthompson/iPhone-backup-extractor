@@ -1,4 +1,4 @@
-"""Run with: python3 -m unittest discover tests"""
+"""Run with: uv run python -m unittest discover tests"""
 
 import base64
 import glob
@@ -7,10 +7,12 @@ import http.client
 import io
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import threading
 import unittest
+import zipfile
 import xml.etree.ElementTree as ElementTree
 from http.server import ThreadingHTTPServer
 
@@ -19,7 +21,7 @@ sys.path[:0] = [os.path.dirname(HERE), HERE]
 
 import make_backup
 from iphone_extract import backup as backups, crypto, pdf, server
-from iphone_extract.notes import body, export, render
+from iphone_extract.notes import body, drawing, export, render
 from iphone_extract.notes.store import NotesStore
 
 PASSWORD = "p\u00e4ss word"
@@ -96,7 +98,7 @@ class Plain(WithBackup):
 
     def test_listing(self):
         self.assertEqual(self.store.warnings, [])
-        self.assertEqual(len(self.store.notes), 12)
+        self.assertEqual(len(self.store.notes), 13)
         first = self.by_title("Shopping \U0001F6D2 list")
         self.assertEqual((first.account, first.folder, first.pinned), ("iCloud", ["Work"], True))
         self.assertEqual(first.created.isoformat(), "2023-03-08T20:26:50+00:00")
@@ -126,10 +128,11 @@ class Plain(WithBackup):
 
     def test_export_html(self):
         result, files = self.run_export("html")
-        self.assertEqual(result["exported"], 8)
+        self.assertEqual(result["exported"], 9)
         self.assertEqual(len(result["skipped"]), 4)
         self.assertEqual(sorted(p for p in files if p.endswith(".html")), sorted([
             "Gmail/Notes/Old style.html",
+            "On My iPhone/Notes/Drawings without images.html",
             "No account/Bodies without a note record/Orphan body.html",
             "iCloud/No folder/Title from body.html",
             "iCloud/Work/-..-escape.html",
@@ -156,9 +159,19 @@ class Plain(WithBackup):
         self.assertIn("<td><p>e &amp; f</p>", page)
         self.assertIn("#tag", page)
         problems = [p for _, p in result["incomplete"]]
-        self.assertEqual(len(problems), 2)
+        self.assertEqual(len(problems), 6)
         self.assertIn("exported a preview", problems[0])
         self.assertIn("record missing", problems[1])
+        folder = "On My iPhone/Notes/Drawings without images files/"
+        shapes = ElementTree.fromstring(files[folder + "Drawing.svg"])
+        self.assertEqual(len(shapes.findall(".//*[@stroke]")), 3)
+        self.assertIn(b"matrix(1 0 0 1 100 0)", files[folder + "Drawing (2).svg"])
+        self.assertEqual(files[folder + "Drawing data.bin"], b"drw?unknown")
+        self.assertIn('<img src="Drawings%20without%20images%20files/Drawing.svg"',
+                      files["On My iPhone/Notes/Drawings without images.html"].decode())
+        self.assertEqual(sum("; redrawn from" in p for p in problems), 2)
+        self.assertIn("starts 6472773f756e6b6e", problems[-2])
+        self.assertIn("the drawing is empty in the backup", problems[-1])
         report = files["Export report.txt"].decode()
         for title in ("Private thoughts", "Never downloaded", "No data row", "Corrupt"):
             self.assertIn(title, report)
@@ -182,10 +195,10 @@ class Plain(WithBackup):
             pdf.extra_arguments.append("--no-sandbox")
             self.addCleanup(pdf.extra_arguments.clear)
         result, files = self.run_export("pdf")
-        self.assertEqual(result["exported"], 8)
-        self.assertEqual(len(result["incomplete"]), 2)
+        self.assertEqual(result["exported"], 9)
+        self.assertEqual(len(result["incomplete"]), 6)
         pages = [p for p in files if p.endswith(".pdf") and " files/" not in p]
-        self.assertEqual(len(pages), 8)
+        self.assertEqual(len(pages), 9)
         self.assertTrue(all(files[p].startswith(b"%PDF-") for p in pages))
         self.assertFalse([p for p in files if p.endswith(".html")])
         self.assertIn("iCloud/Work/Plans-2024/Attachments files/Photo #1.png", files)
@@ -198,16 +211,16 @@ class Plain(WithBackup):
             result, files = self.run_export("pdf")
         finally:
             pdf.find_browser = find
-        self.assertEqual(result["exported"], 8)
-        self.assertEqual(len([p for p in files if p.endswith(".html")]), 8)
-        self.assertEqual(sum("saved as HTML" in p for _, p in result["incomplete"]), 8)
+        self.assertEqual(result["exported"], 9)
+        self.assertEqual(len([p for p in files if p.endswith(".html")]), 9)
+        self.assertEqual(sum("saved as HTML" in p for _, p in result["incomplete"]), 9)
 
     def test_export_enex(self):
         result, files = self.run_export("enex")
-        self.assertEqual(result["exported"], 8)
+        self.assertEqual(result["exported"], 9)
         self.assertEqual(len(result["skipped"]), 4)
         self.assertEqual(sorted(files), sorted([
-            "Export report.txt", "Gmail/Notes.enex", "No account/Bodies without a note record.enex",
+            "Export report.txt", "Gmail/Notes.enex", "On My iPhone/Notes.enex", "No account/Bodies without a note record.enex",
             "iCloud/No folder.enex", "iCloud/Work.enex", "iCloud/Work/Plans-2024.enex"]))
         notes = {}
         for path in files:
@@ -215,7 +228,7 @@ class Plain(WithBackup):
                 for note in ElementTree.fromstring(files[path]).iter("note"):
                     content = ElementTree.fromstring(note.findtext("content").encode("utf-8"))
                     notes[note.findtext("title")] = note, content
-        self.assertEqual(len(notes), 8)
+        self.assertEqual(len(notes), 9)
         note, content = notes["Shopping \U0001F6D2 list"]
         self.assertEqual(note.findtext("created"), "20230308T202650Z")
         self.assertEqual([t.get("checked") for t in content.iter("en-todo")], ["true", "false"])
@@ -270,6 +283,32 @@ class Names(unittest.TestCase):
             self.assertFalse(set(name) & set("/\0\n") or name.startswith("."))
 
 
+class Drawings(unittest.TestCase):
+    def test_against_pencilkit(self):
+        for name in ("case04-pressure-ramp", "case06-inks"):
+            base = os.path.join(HERE, "fixtures", name)
+            with open(base + ".pkdrawing", "rb") as f:
+                data = f.read()
+            with open(base + ".truth.json") as f:
+                truth = json.load(f)["strokes"]
+            for blob in (data, make_backup.gzip.compress(data)):
+                found = drawing.strokes(blob)
+                self.assertEqual(
+                    [s.points for s in found],
+                    [[(p["x"], p["y"], p["w"]) for p in t["controlPoints"]] for t in truth])
+                self.assertEqual([s.colour for s in found], [
+                    "#%02x%02x%02x" % tuple(int(t["color"][c] * 255) for c in "rgb") for t in truth])
+
+    def test_damaged_drawings(self):
+        for data in (make_backup.pencilkit_drawing(), make_backup.gzip.decompress(make_backup.older_drawing())):
+            for i in range(len(data)):
+                for bad in (data[:i], data[:i] + bytes([data[i] ^ 0xFF]) + data[i + 1:]):
+                    try:
+                        ElementTree.fromstring(drawing.to_svg(bad))
+                    except drawing.DrawingError:
+                        pass
+
+
 class Damage(unittest.TestCase):
     def test_truncated_and_altered_bodies(self):
         import gzip
@@ -310,12 +349,82 @@ class Server(WithBackup):
         self.assertEqual(call("open", {"path": self.path})[1]["type"], "PasswordRequired")
         self.assertEqual(call("open", {"path": self.path, "password": "x"})[1]["type"], "WrongPassword")
         opened = call("open", {"path": self.path, "password": PASSWORD})[1]
-        self.assertEqual(len(opened["notes"]), 12)
+        self.assertEqual(len(opened["notes"]), 13)
         note = next(n for n in opened["notes"] if n["title"] == "Attachments")
         self.assertIn("[Photo #1.png]", call("preview", {"key": note["key"]})[1]["html"])
         with tempfile.TemporaryDirectory() as out:
             done = call("export", {"keys": [note["key"]], "destination": out, "format": "html"})[1]
             self.assertEqual(done["exported"], 1)
+
+
+class CommandLine(WithBackup):
+    password = PASSWORD
+
+    def run_cli(self, *args, password=PASSWORD):
+        done = subprocess.run([sys.executable, "-m", "iphone_extract"] + list(args),
+                              input=(password + "\n").encode("utf-8"), cwd=os.path.dirname(HERE),
+                              env=dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUTF8="1"),
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        return done.returncode, done.stdout.decode("utf-8"), done.stderr.decode("utf-8")
+
+    def test_backups(self):
+        status, out, _ = self.run_cli("backups", self.root, "--json")
+        self.assertEqual((status, json.loads(out)[0]["path"]), (0, self.path))
+
+    def test_list(self):
+        status, out, err = self.run_cli("list", self.root, "--password-stdin", "--folder", "WORK")
+        self.assertEqual(status, 0)
+        self.assertRegex(out, r"n12 .*Private thoughts  \[iCloud / Work\]  \(locked\)")
+        self.assertNotIn("Old style", out)
+        _, out, _ = self.run_cli("list", self.path, "--password-stdin", "--json", "--search", "shop")
+        self.assertEqual([n["id"] for n in json.loads(out)], ["n10"])
+
+    def test_export(self):
+        with tempfile.TemporaryDirectory() as temp:
+            args = ["export", self.path, "--password-stdin", "-o", temp, "-f", "markdown"]
+            status, out, _ = self.run_cli(*args, "--note", "n10")
+            self.assertEqual(status, 0)
+            self.assertTrue(os.path.isdir(os.path.join(out.strip(), "iCloud", "Work")))
+        with tempfile.TemporaryDirectory() as temp:
+            status, _, err = self.run_cli("export", self.path, "--password-stdin", "-o", temp)
+            self.assertEqual(status, 3)
+            self.assertIn("Locked note", err)
+
+    def test_debug(self):
+        with tempfile.TemporaryDirectory() as temp:
+            target = os.path.join(temp, "d.zip")
+            args = ["debug", self.path, "--password-stdin", "-o", target]
+            status, out, _ = self.run_cli(*args)
+            self.assertEqual(status, 0)
+            self.assertIn("com.apple.drawing.2: the drawing is empty in the backup", out)
+            self.assertIn("starts 6472773f756e6b6e", out)
+            with zipfile.ZipFile(target) as archive:
+                report = json.loads(archive.read("report.json"))
+                everything = b"".join(map(archive.read, archive.namelist()))
+                notes = {n["id"]: n for n in report["notes"]}
+                self.assertEqual(sorted(notes), ["n11", "n13", "n14", "n15", "n20"])
+                bad = notes["n20"]["attachments"][2]["record"][0]
+                blob = next(v for v in bad.values() if isinstance(v, dict))
+                self.assertEqual(archive.read(blob["file"]), b"drw?unknown")
+                preview = notes["n11"]["attachments"][0]
+                self.assertIn(b"large preview", [archive.read(f["file"]) for f in preview["files"]])
+            self.assertNotIn(b"private", everything)
+            self.assertNotIn(b"pears", everything)
+            self.assertEqual(self.run_cli(*args)[0], 1)     # does not overwrite
+            self.assertEqual(self.run_cli("debug", self.path, "--password-stdin", "--note", "n10",
+                                          "-o", target + "2")[0], 0)
+            self.assertFalse(os.path.exists(target + "2"))
+
+    def test_errors(self):
+        for args, password, message in (
+                (["list", self.path], PASSWORD, "--password-stdin"),
+                (["list", self.path, "--password-stdin"], "wrong", "not correct"),
+                (["list", self.path, "--password-stdin", "--note", "n999"], PASSWORD, "No such note"),
+                (["list", os.path.join(self.root, "none")], PASSWORD, "No such folder")):
+            status, out, err = self.run_cli(*args, password=password)
+            self.assertEqual((status, out), (1, ""))
+            self.assertIn(message, err)
+            self.assertNotIn("Traceback", err)
 
 
 if __name__ == "__main__":

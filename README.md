@@ -2,22 +2,52 @@
 
 Lists and exports Apple Notes from a local iPhone backup (iOS 10 or later) made
 by Finder or iTunes. The backup is only read, never changed. Runs on macOS and
-Linux. No third-party packages; nothing to compile.
+Linux. Managed with [uv](https://docs.astral.sh/uv/); no third-party dependencies.
 
-## Run on a Mac
+## Run
 
-1. Check for Python 3.9 or later: `python3 --version`. If macOS offers to
-   install the Command Line Tools, accept (this is not Xcode), or install Python
-   from python.org.
-2. In Terminal:
+1. [Install uv](https://docs.astral.sh/uv/getting-started/installation/):
+   `brew install uv`, or
+
+       curl -LsSf https://astral.sh/uv/install.sh | sh
+
+2. In a terminal:
 
        git clone https://github.com/martinjthompson/iPhone-backup-extractor.git
        cd iPhone-backup-extractor
-       python3 run.py
+       uv run notes-extractor
 
-   A page opens in your browser. Later you can double-click
-   `Notes Extractor.command` instead; macOS may ask you to approve it first.
+   uv finds or downloads Python 3.9 or later. A page opens in your browser. On a
+   Mac, double-clicking `Notes Extractor.command` does the same; macOS may ask
+   you to approve it first.
 3. Pick the backup, unlock it if encrypted, select notes, export.
+
+### Command line
+
+    uv run notes-extractor backups
+    uv run notes-extractor list BACKUP
+    uv run notes-extractor export BACKUP -f markdown -o ~/Desktop
+
+`BACKUP` is a backup's folder. Leave it out if the standard macOS folder holds
+only one. `list` and `export` can be narrowed with `--folder TEXT`,
+`--search TEXT` (titles) and `--note ID`. Formats: `html`, `pdf`, `markdown`,
+`enex`. `backups` and `list` accept `--json`. Add `--help` for the rest.
+
+The backup password is prompted for. In scripts, pipe it in with
+`--password-stdin`; it is not accepted as an argument, where other users could
+see it. `export` exits with 0 if complete, 3 if anything was not exported, 1 on error.
+
+### Reporting a problem
+
+    uv run notes-extractor debug BACKUP --search TITLE
+
+This prints a summary and writes `notes-debug.zip`, holding the database records,
+binary data and backup files behind each problem in the matching notes. It is not
+encrypted. It leaves out the text of readable notes, but can include attachments
+and the body of a damaged note, so look through it before sending it, and do not
+post it publicly.
+
+### Mac: access to backups
 
 macOS protects `~/Library/Application Support/MobileSync/Backup`. If access is
 refused, either:
@@ -26,9 +56,9 @@ refused, either:
   then restart Terminal; or
 - copy the backup folder elsewhere in Finder and choose the copy.
 
-## Run on Linux
+### Linux
 
-`python3 run.py`, then enter the folder that holds the backup. Encrypted backups
+Enter the folder that holds the backup. Encrypted backups
 need OpenSSL's `libcrypto` 1.1 or later.
 
 ## Output
@@ -63,10 +93,14 @@ Notes puts imports in an "Imported Notes" folder. Try one small folder first.
 
 - Locked notes are listed, not decrypted.
 - Drawings and scans are exported as the image or PDF that Notes saved, if present.
+- Without that image, `com.apple.drawing` and `com.apple.drawing.2` drawings are
+  redrawn from their strokes as SVG and reported. Shading may differ, and erased
+  parts may show. If the strokes cannot be read, the raw data is saved instead.
 - If an attachment's original is absent, the largest preview is exported and reported.
 - Attachments in older-format notes (`notes.sqlite`) are not exported.
 - PDFs name attached files but do not link to them.
 - HEIC and TIFF images appear in PDFs only on macOS; the original is always in `Title files/`.
+- ENEX: redrawn drawings are SVG, which Notes may not import.
 - ENEX: older-format notes become plain text. Apple does not say which
   attachment types, formatting or dates Notes keeps on import.
 - Markdown omits underline, colour and superscript.
@@ -84,8 +118,8 @@ Notes puts imports in an "Imported Notes" folder. Try one small folder first.
 
 ## Tests
 
-    python3 -m unittest discover tests
-    python3 tests/make_backup.py /tmp/sample-backup [PASSWORD]
+    uv run python -m unittest discover tests
+    uv run python tests/make_backup.py /tmp/sample-backup [PASSWORD]
 
 The first runs the tests, including published AES test vectors against the
 system's AES library. The second makes a sample backup to try.
@@ -97,7 +131,8 @@ system's AES library. The second makes a sample backup to try.
 - `iphone_extract/notes/`: database (`store.py`), note format (`body.py`), output
   (`render.py`, `enex.py`, `export.py`).
 - `iphone_extract/pdf.py`: HTML to PDF through an installed browser.
-- `iphone_extract/server.py`, `ui.html`: interface.
+- `iphone_extract/server.py`, `ui.html`: browser interface.
+- `iphone_extract/cli.py`: command line.
 
 Another data type would be a new folder beside `notes/`, using `Backup.find`,
 `extract` and `open_database`.
@@ -115,6 +150,12 @@ Taken from those sources:
 - note text, styles, tables and galleries. Decoding was also run on the sample
   note bodies published with apple_cloud_notes_parser.
 
+Drawing strokes follow two published descriptions:
+[inkterop](https://github.com/cable729/inkterop/blob/HEAD/docs/formats/pencilkit.md)
+(July 2026, PencilKit) and [notesutils](https://github.com/dunhamsteve/notesutils)
+(2022, older drawings). The PencilKit reader matches sample drawings written by
+Apple's framework. That Notes stores its drawings in exactly these forms is inferred.
+
 ENEX output was validated against Evernote's published
 [export](http://xml.evernote.com/pub/evernote-export4.dtd) and
 [content](http://xml.evernote.com/pub/enml2.dtd) definitions.
@@ -128,6 +169,7 @@ Inferred, not confirmed by a source:
 ## Not tested
 
 - A real iPhone backup, encrypted or not.
+- Drawings redrawn from a real Notes database.
 - Importing the ENEX files into Notes.
 - macOS: PDF export, HEIC conversion, CommonCrypto, folder permissions, the folder dialog and the `.command` file.
 - Backups made on Linux with `idevicebackup2`.

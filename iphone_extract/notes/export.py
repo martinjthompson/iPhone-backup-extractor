@@ -7,7 +7,7 @@ import re
 import unicodedata
 import urllib.parse
 
-from .. import pdf
+from .. import pdf, version
 from ..backup import BackupError
 from . import body, enex, render
 from .store import OK
@@ -45,7 +45,7 @@ class _Names:
             n += 1
 
 
-def _inside(path, parent):
+def is_inside(path, parent):
     path, parent = os.path.realpath(path), os.path.realpath(parent)
     return path == parent or path.startswith(parent.rstrip(os.sep) + os.sep)
 
@@ -53,7 +53,7 @@ def _inside(path, parent):
 def export(backup, store, keys, destination, file_format="html", progress=lambda done, total: None):
     """Export the notes whose keys are given. Returns a summary dict."""
     destination = os.path.abspath(os.path.expanduser(destination))
-    if _inside(destination, backup.path):
+    if is_inside(destination, backup.path):
         raise BackupError("Choose a destination outside the backup folder")
     if file_format not in FORMATS:
         raise BackupError("Unknown format: %s" % file_format)
@@ -76,7 +76,7 @@ def export(backup, store, keys, destination, file_format="html", progress=lambda
 
     folders = {}
     if file_format == "enex":
-        tool = enex.Writer(backup, store)
+        tool = enex.Writer(store)
     else:
         tool = pdf.Printer(browser) if browser else None
 
@@ -84,7 +84,7 @@ def export(backup, store, keys, destination, file_format="html", progress=lambda
         parts = [note.account or "No account"] + (note.folder or ["No folder"])
         if file_format == "enex":
             return tool.add(note, _enex_path(root, folders, names, parts))
-        return _write(backup, store, note, _folder(root, folders, names, parts), names,
+        return _write(store, note, _folder(root, folders, names, parts), names,
                       PAGES[file_format], tool)
 
     try:
@@ -95,8 +95,8 @@ def export(backup, store, keys, destination, file_format="html", progress=lambda
 
     report = os.path.join(root, "Export report.txt")
     with open(report, "w", encoding="utf-8") as f:
-        f.write("Backup: %s\nExported: %d\nNot exported: %d\nProblems: %d\n"
-                % (backup.path, len(exported), len(skipped), len(incomplete)))
+        f.write("Notes Extractor %s\nBackup: %s\nExported: %d\nNot exported: %d\nProblems: %d\n"
+                % (version(), backup.path, len(exported), len(skipped), len(incomplete)))
         for heading, items in (("NOT EXPORTED", skipped), ("PROBLEMS", incomplete)):
             if items:
                 f.write("\n%s\n" % heading)
@@ -148,7 +148,7 @@ def _folder(root, folders, names, parts):
     return path
 
 
-def _write(backup, store, note, folder, names, renderer, printer):
+def _write(store, note, folder, names, renderer, printer):
     stem = names.take(folder, safe_name(note.title), [renderer.extension, ".html", " files"])
     files_name = stem + " files"
     files_dir = os.path.join(folder, files_name)
@@ -173,7 +173,7 @@ def _write(backup, store, note, folder, names, renderer, printer):
             target = os.path.join(files_dir, *parts)
             os.makedirs(os.path.dirname(target), exist_ok=True)
             try:
-                backup.extract(entry, target)
+                store.save(entry, target)
             except BackupError as e:
                 if os.path.exists(target):
                     os.remove(target)
