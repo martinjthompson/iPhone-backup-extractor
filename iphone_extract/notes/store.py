@@ -11,6 +11,7 @@ import re
 import sqlite3
 
 from ..backup import BackupError
+from ..database import Database
 from . import body, drawing
 
 GROUP = "AppDomainGroup-group.com.apple.notes"
@@ -61,25 +62,6 @@ class Attachment:
         self.problem = ""
 
 
-class _Database:
-    def __init__(self, db):
-        self.db = db
-        self.tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-
-    def columns(self, table):
-        return {r[1] for r in self.db.execute('PRAGMA table_info("%s")' % table)}
-
-    def rows(self, table, wanted, where="1", args=()):
-        """Rows as dicts; columns the table lacks are None."""
-        present = self.columns(table)
-        selected = [c for c in wanted if c in present]
-        sql = "SELECT %s FROM %s WHERE %s" % (", ".join(selected), table, where)
-        for row in self.db.execute(sql, args):
-            record = dict.fromkeys(wanted)
-            record.update(zip(selected, row))
-            yield record
-
-
 class NotesStore:
     def __init__(self, backup):
         self._backup = backup
@@ -92,7 +74,7 @@ class NotesStore:
                 try:
                     db = backup.open_database(*source)
                     if db is not None:
-                        load(_Database(db))
+                        load(Database(db))
                 except (sqlite3.DatabaseError, BackupError) as e:
                     self.warnings.append("%s could not be read: %s" % (source[1], e))
             if self.modern is None and self._legacy is None and not self.warnings:

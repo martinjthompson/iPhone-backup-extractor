@@ -51,6 +51,15 @@ def find_browser():
     return next(filter(None, map(shutil.which, _COMMANDS)), None)
 
 
+def to_jpeg(path, target):
+    """Convert an image that browsers may not show. macOS only; returns whether it worked."""
+    if sys.platform != "darwin":
+        return False
+    done = subprocess.run(["/usr/bin/sips", "-s", "format", "jpeg", path, "--out", target],
+                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return done.returncode == 0 and os.path.isfile(target) and os.path.getsize(target) > 0
+
+
 class Printer:
     def __init__(self, browser):
         self._browser = browser
@@ -140,13 +149,9 @@ class Printer:
         """A version of an image that the browser can show, or None."""
         if not path.lower().endswith((".heic", ".heif", ".tif", ".tiff")):
             return path
-        if sys.platform != "darwin":
-            return None
         handle, target = tempfile.mkstemp(suffix=".jpg", dir=self._temp)
         os.close(handle)
-        done = subprocess.run(["/usr/bin/sips", "-s", "format", "jpeg", path, "--out", target],
-                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        return target if done.returncode == 0 and os.path.getsize(target) else None
+        return target if to_jpeg(path, target) else None
 
     def close(self):
         self._stop()

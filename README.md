@@ -1,7 +1,7 @@
 # Notes Extractor
 
-Lists and exports Apple Notes from a local iPhone backup (iOS 10 or later) made
-by Finder or iTunes. The backup is only read, never changed. Runs on macOS and
+Lists and exports Apple Notes and other data from a local iPhone backup (iOS 10
+or later) made by Finder or iTunes. The backup is only read, never changed. Runs on macOS and
 Linux. Managed with [uv](https://docs.astral.sh/uv/); no third-party dependencies.
 
 ## Run
@@ -20,7 +20,8 @@ Linux. Managed with [uv](https://docs.astral.sh/uv/); no third-party dependencie
    uv finds or downloads Python 3.9 or later. A page opens in your browser. On a
    Mac, double-clicking `Notes Extractor.command` does the same; macOS may ask
    you to approve it first.
-3. Pick the backup, unlock it if encrypted, select notes, export.
+3. Pick the backup, or browse to its folder. Unlock it if encrypted.
+4. Choose a kind of data on the left, or "All files". Export from the bar below.
 
 ### Command line
 
@@ -46,6 +47,16 @@ binary data and backup files behind each problem in the matching notes. It is no
 encrypted. It leaves out the text of readable notes, but can include attachments
 and the body of a damaged note, so look through it before sending it, and do not
 post it publicly.
+
+For everything other than notes:
+
+    uv run notes-extractor data BACKUP
+    uv run notes-extractor dump BACKUP --kind messages --kind photos -f csv
+    uv run notes-extractor dump BACKUP --kind files --domain CameraRollDomain --path Media/DCIM
+
+`data` lists the kinds in the backup, with counts. `dump` exports them all, except
+raw files, if no `--kind` is given; `--no-files` leaves out photos, attachments and
+recordings.
 
 ### Mac: access to backups
 
@@ -76,6 +87,36 @@ could not be read and attachments that are missing.
 PDF needs Chrome, Chromium, Edge or Brave installed. It is run in the background
 with an empty profile, scripts disabled and host names blocked. A note that
 cannot be converted is saved as HTML and reported.
+
+## Other data
+
+| Kind | Notes |
+| --- | --- |
+| Messages | SMS, iMessage and RCS, with attachments and recently deleted messages |
+| WhatsApp | Messages and media |
+| Contacts | Names, numbers, email and postal addresses; no contact photos |
+| Calls | Encrypted backups only |
+| Voicemail | Recordings and transcripts |
+| Photos and videos | With edited versions and Live Photo videos; no albums |
+| Voice memos | |
+| Calendar | |
+| Reminders | Newer database layout only; older ones are reported |
+| Safari history | Encrypted backups only |
+| Safari bookmarks | Includes the reading list |
+| Apps | Names and file counts |
+
+Each is exported as CSV or JSON, with its files in a folder beside it. Files that are
+listed but not in the backup, such as photos kept only in iCloud, are in `Export report.txt`.
+Dates in exports are UTC, except all-day and floating calendar events, which have no
+time zone. In CSV, text that a spreadsheet would run as a formula starts with `'`.
+
+"All files" browses everything else by domain and folder, including Health data and
+other apps' data. It shows images, audio, video, PDFs, text, property lists and the
+tables of any SQLite database, and exports files or folders unchanged.
+
+[Apple documents](https://support.apple.com/en-gb/108353) that saved passwords, Wi-Fi
+settings, website history, Health data and call history are only in encrypted backups.
+Saved passwords are not decrypted.
 
 ## Import into Notes on another iPhone or Mac
 
@@ -111,10 +152,10 @@ Notes puts imports in an "Imported Notes" folder. Try one small folder first.
 
 - The page is served on 127.0.0.1 only and needs a random token per run.
 - The backup password is not written to disk or logged.
-- Decrypted copies of the backup's index and Notes databases exist in a private
+- Decrypted copies of the backup's index and of databases and files being read exist in a private
   temporary folder (`iphone-extract-…` in `$TMPDIR`) while the program runs, and
   are deleted when it stops. A forced kill or power loss can leave them behind.
-- Exported notes are not encrypted.
+- Exports are not encrypted.
 
 ## Tests
 
@@ -127,6 +168,9 @@ system's AES library. The second makes a sample backup to try.
 ## Layout
 
 - `iphone_extract/backup.py`: finds, unlocks and reads backups. Knows nothing about Notes.
+- `iphone_extract/data/`: other data. `kinds.py` reads each kind, `files.py` browses
+  files, `export.py` writes CSV, JSON and files, `table.py` holds a list.
+- `iphone_extract/database.py`: reads tables whose columns vary.
 - `iphone_extract/crypto.py`: AES through CommonCrypto (macOS) or libcrypto.
 - `iphone_extract/notes/`: database (`store.py`), note format (`body.py`), output
   (`render.py`, `enex.py`, `export.py`).
@@ -134,8 +178,7 @@ system's AES library. The second makes a sample backup to try.
 - `iphone_extract/server.py`, `ui.html`: browser interface.
 - `iphone_extract/cli.py`: command line.
 
-Another data type would be a new folder beside `notes/`, using `Backup.find`,
-`extract` and `open_database`.
+Another kind of data is a loading function and an entry in `KINDS` in `data/kinds.py`.
 
 ## Basis for the formats
 
@@ -149,6 +192,11 @@ Taken from those sources:
 - database columns, and folder and attachment paths;
 - note text, styles, tables and galleries. Decoding was also run on the sample
   note bodies published with apple_cloud_notes_parser.
+
+Database paths and columns of the other kinds of data come from source code of
+[iLEAPP](https://github.com/abrignoni/iLEAPP) and [MVT](https://github.com/mvt-project/mvt)
+(both December 2026). The reader for messages stored only as formatted text was run on
+nine samples published with [imessage-exporter](https://github.com/ReagentX/imessage-exporter).
 
 Drawing strokes follow two published descriptions:
 [inkterop](https://github.com/cable729/inkterop/blob/HEAD/docs/formats/pencilkit.md)
@@ -165,6 +213,10 @@ Inferred, not confirmed by a source:
 - `ZMARKEDFORDELETION` meaning "marked for deletion" (one secondary source);
 - attachments that are folders (packages) being stored as separate files under
   the attachment's name.
+
+- backup domains of message attachments, reminders, voice memos and voicemail;
+- where edited photos and Live Photo videos are kept;
+- bookmark folders, and the meaning of message kinds other than plain messages.
 
 ## Not tested
 
