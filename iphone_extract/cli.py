@@ -1,18 +1,22 @@
-"""Export Apple Notes from a local iPhone backup.
+"""Export Apple Notes and other data from a local iPhone backup.
 
 Without a command, opens the browser interface.
 """
 
 import argparse
+import contextlib
 import getpass
 import json
 import os
 import signal
 import sys
+import time
 import unicodedata
 
 from . import backup as backups
 from . import server, version
+from .data import export as data_export
+from .data.kinds import BY_KEY, KINDS, Library
 from .notes import debug, export as notes_export
 from .notes.store import OK, NotesStore
 
@@ -51,11 +55,18 @@ def _password(from_stdin):
     return getpass.getpass("Backup password: ")
 
 
-def _with_notes(args, action):
+def _with_backup(args, action):
     chosen = _choose(args.backup)
     password = _password(args.password_stdin) if chosen["encrypted"] else None
     backup = backups.Backup(chosen["path"], password)
     try:
+        return action(args, backup)
+    finally:
+        backup.close()
+
+
+def _with_notes(args, action):
+    def run(args, backup):
         store = NotesStore(backup)
         try:
             for warning in store.warnings:
@@ -63,8 +74,7 @@ def _with_notes(args, action):
             return action(args, backup, store)
         finally:
             store.close()
-    finally:
-        backup.close()
+    return _with_backup(args, run)
 
 
 def _place(note):
@@ -118,22 +128,31 @@ def _list(args, backup, store):
     return 0
 
 
+@contextlib.contextmanager
+def _progress():
+    """A function that shows progress on one line of a terminal, at most ten times a second."""
+    show, last = sys.stderr.isatty(), 0
+
+    def progress(done, total):
+        nonlocal last
+        if show and (done == total or time.monotonic() - last > 0.1):
+            last = time.monotonic()
+            print("\rExporting %d of %d" % (done, total), end="", file=sys.stderr, flush=True)
+
+    try:
+        yield progress
+    finally:
+        if show:
+            print(file=sys.stderr)
+
+
 def _export(args, backup, store):
     notes = _select(args, store)
     if not notes:
         raise backups.BackupError("No notes match")
-    show = sys.stderr.isatty()
-
-    def progress(done, total):
-        if show:
-            print("\rExporting %d of %d" % (done, total), end="", file=sys.stderr, flush=True)
-
-    try:
+    with _progress() as progress:
         result = notes_export.export(backup, store, [n.key for n in notes], args.output,
                                      args.format, progress)
-    finally:
-        if show:
-            print(file=sys.stderr)
     for heading, items in (("Not exported", result["skipped"]), ("Problem", result["incomplete"])):
         for label, problem in items:
             print(_printable("%s: %s: %s" % (heading, label, problem)), file=sys.stderr)
@@ -167,6 +186,57 @@ def _debug(args, backup, store):
     return 0
 
 
+def _data(args, backup):
+    library = Library(backup)
+    listed = []
+    for kind in library.kinds():
+        table = library.table(kind["key"]) if kind["present"] else None
+        listed.append({"kind": kind["key"], "title": kind["title"], "present": kind["present"],
+                       "entries": len(table.rows) if table else 0,
+                       "warnings": table.warnings if table else []})
+    if args.json:
+        print(json.dumps(listed, indent=2))
+        return 0
+    for k in listed:
+        note = "" if k["present"] else "not in this backup"
+        if not k["present"] and BY_KEY[k["kind"]].encrypted_only and not backup.encrypted:
+            note += "; only encrypted backups include it"
+        print("%-17s %7s  %s" % (k["kind"], k["entries"] if k["present"] else "-", note))
+        for warning in k["warnings"]:
+            print("Warning: %s: %s" % (k["title"], _printable(warning)), file=sys.stderr)
+    print("%-17s %7d" % ("files", sum(n for _, n in backup.domains())))
+    return 0
+
+
+def _dump(args, backup):
+    kinds = list(dict.fromkeys(args.kind or ()))
+    if "files" in kinds and len(kinds) > 1:
+        raise backups.BackupError("Export files separately from the other kinds")
+    if (args.domain or args.path) and kinds != ["files"]:
+        raise backups.BackupError("--domain and --path need --kind files")
+    if args.path and not args.domain:
+        raise backups.BackupError("--path needs --domain")
+    with _progress() as progress:
+        if kinds == ["files"]:
+            entries = backup.files(args.domain or "", (args.path or "").strip("/"))
+            if not entries:
+                raise backups.BackupError("No files match")
+            result = data_export.files(backup, entries, args.output, progress)
+        else:
+            library = Library(backup)
+            kinds = kinds or [k["key"] for k in library.kinds() if k["present"]]
+            result = data_export.tables(backup, [(library.table(k), None) for k in kinds], args.output,
+                                        args.format, not args.no_files, progress)
+    for label, problem in result["incomplete"]:
+        print(_printable("Problem: %s: %s" % (label, problem)), file=sys.stderr)
+    if kinds == ["files"]:
+        print("Exported %d files" % result["files"], file=sys.stderr)
+    else:
+        print("Exported %d entries and %d files" % (result["exported"], result["files"]), file=sys.stderr)
+    print(result["folder"])
+    return EXIT_INCOMPLETE if result["incomplete"] else 0
+
+
 def _parser():
     parser = argparse.ArgumentParser(prog="notes-extractor", description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -179,11 +249,12 @@ def _parser():
     p.add_argument("root", nargs="?", help="folder to look in (default: the standard macOS folder)")
     p.add_argument("--json", action="store_true", help="print JSON")
 
-    source = argparse.ArgumentParser(add_help=False)
-    source.add_argument("backup", nargs="?",
+    opened = argparse.ArgumentParser(add_help=False)
+    opened.add_argument("backup", nargs="?",
                         help="backup folder (default: the only backup in the standard macOS folder)")
-    source.add_argument("--password-stdin", action="store_true",
+    opened.add_argument("--password-stdin", action="store_true",
                         help="read the backup password from standard input instead of prompting")
+    source = argparse.ArgumentParser(add_help=False, parents=[opened])
     source.add_argument("--note", metavar="ID", action="append",
                         help="only this note, by the ID that 'list' shows; repeatable")
     source.add_argument("--folder", metavar="TEXT", help="only notes whose account or folder contains TEXT")
@@ -205,6 +276,21 @@ def _parser():
                             description="Writes a zip with the records and files behind each problem.")
     p.add_argument("-o", "--output", metavar="ZIP", default="notes-debug.zip",
                    help="file to create (default: %(default)s)")
+
+    p = commands.add_parser("data", parents=[opened], help="list the other kinds of data, with counts")
+    p.add_argument("--json", action="store_true", help="print JSON")
+
+    p = commands.add_parser("dump", parents=[opened], help="export other data, or any files",
+                            description="Prints the new export folder's path. Exit status: 0 complete, "
+                                        "3 some files or data not exported, 1 error.")
+    p.add_argument("--kind", action="append", choices=[k.key for k in KINDS] + ["files"], metavar="KIND",
+                   help="only this kind, as 'data' shows it; repeatable (default: all except files)")
+    p.add_argument("-f", "--format", choices=data_export.FORMATS, default="csv", help="default: %(default)s")
+    p.add_argument("--no-files", action="store_true", help="leave out photos, attachments and recordings")
+    p.add_argument("--domain", help="with --kind files: only this domain, such as CameraRollDomain")
+    p.add_argument("--path", help="with --domain: only this file or folder")
+    p.add_argument("-o", "--output", metavar="FOLDER", default="~/iPhone Notes",
+                   help="where to create the export folder (default: %(default)s)")
     return parser
 
 
@@ -217,6 +303,10 @@ def _run(args):
         return _with_notes(args, _export)
     if args.command == "debug":
         return _with_notes(args, _debug)
+    if args.command == "data":
+        return _with_backup(args, _data)
+    if args.command == "dump":
+        return _with_backup(args, _dump)
     server.main(open_browser=not args.no_browser)
     return 0
 

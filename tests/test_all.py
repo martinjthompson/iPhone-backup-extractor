@@ -1,6 +1,7 @@
 """Run with: uv run python -m unittest discover tests"""
 
 import base64
+import csv
 import glob
 import hashlib
 import http.client
@@ -21,6 +22,9 @@ sys.path[:0] = [os.path.dirname(HERE), HERE]
 
 import make_backup
 from iphone_extract import backup as backups, crypto, pdf, server
+from iphone_extract.data import export as data_export
+from iphone_extract.data.files import Browser
+from iphone_extract.data.kinds import KINDS, Library, attributed_text
 from iphone_extract.notes import body, drawing, export, render
 from iphone_extract.notes.store import NotesStore
 
@@ -74,7 +78,8 @@ class WithBackup(unittest.TestCase):
         cls.temp = tempfile.TemporaryDirectory()
         cls.root = os.path.join(cls.temp.name, "Backup")
         cls.path = os.path.join(cls.root, "device")
-        make_backup.build(cls.path, make_backup.sample_files(cls.era), cls.password)
+        make_backup.build(cls.path, {**make_backup.sample_files(cls.era), **make_backup.other_files()},
+                          cls.password)
         cls.before = snapshot(cls.root)
         cls.backup = backups.Backup(cls.path, cls.password)
         cls.store = NotesStore(cls.backup)
@@ -254,6 +259,159 @@ class Plain(WithBackup):
         self.assertEqual(snapshot(self.root), self.before)
 
 
+class Data(WithBackup):
+    def setUp(self):
+        self.library = Library(self.backup)
+
+    def rows(self, key):
+        table = self.library.table(key)
+        self.assertEqual(table.warnings, [])
+        names = [c for c, _ in table.columns]
+        for row in table.rows:
+            self.assertEqual(len(row.values), len(names))
+        return [dict(zip(names, r.values)) for r in table.rows]
+
+    def test_every_kind_is_found(self):
+        for kind in self.library.kinds():
+            self.assertTrue(kind["present"], kind["key"])
+            self.assertTrue(self.rows(kind["key"]), kind["key"])
+
+    def test_messages(self):
+        rows = self.rows("messages")
+        self.assertEqual([r["From"] for r in rows], ["Ada Lovelace", "Me", "Ada Lovelace", "+15550100", "Ada Lovelace"])
+        self.assertEqual([r["Conversation"] for r in rows], ["Ada Lovelace"] * 3 + ["Book club"] * 2)
+        self.assertEqual(rows[0]["Date"].isoformat(), "2025-09-19T18:40:00+00:00")
+        self.assertEqual(rows[1]["Text"], "Long " * 60 + "end \u00e9")
+        self.assertEqual((rows[2]["Text"], rows[2]["Attachments"]), ("", "pic.png, gone.mov"))
+        self.assertEqual([bool(r["Deleted"]) for r in rows], [False] * 4 + [True])
+
+    def test_attributed_text_damage(self):
+        blob = make_backup.attributed("x" * 200)
+        for i in range(len(blob)):
+            attributed_text(blob[:i])
+        self.assertEqual(attributed_text(None), "")
+
+    def test_other_kinds(self):
+        ada, dentist = self.rows("contacts")
+        self.assertEqual((ada["Name"], ada["Phone"], ada["Email"], ada["Address"]),
+                         ("Ada Lovelace", "Mobile: 07700 900123", "work: Ada@example.com", "work: 1 High St, London"))
+        self.assertEqual(ada["Birthday"], "1904-01-01")
+        self.assertEqual(dentist["Name"], "Dentist")
+        calls = self.rows("calls")
+        self.assertEqual([(c["Direction"], c["Name"], c["Outcome"], c["Type"]) for c in calls],
+                         [("Incoming", "Ada Lovelace", "Answered", "Phone"), ("Outgoing", "", "", "FaceTime video")])
+        self.assertEqual([(w["From"], w["Conversation"], w["Text"]) for w in self.rows("whatsapp")],
+                         [("Grace", "Grace", "Hi"), ("Ada Lovelace", "Family", "Caption")])
+        voicemail, = self.rows("voicemail")
+        self.assertEqual((voicemail["Name"], voicemail["Transcript"]), ("Dentist", "Call me back"))
+        photo, video = self.rows("photos")
+        self.assertEqual((photo["Name"], photo["In backup"], photo["Latitude"]), ("Sunset.png", "Yes", 51.5))
+        self.assertEqual((video["In backup"], video["Latitude"], bool(video["Deleted"])), ("", None, True))
+        self.assertEqual([n for n, _, _ in self.library.table("photos").rows[0].files],
+                         ["IMG_0001.PNG", "IMG_0001.MOV", "IMG_0001 edited.png"])
+        lunch, holiday = self.rows("calendar")
+        self.assertEqual((lunch["People"], lunch["Location"]), ("Ada", "Cafe, 2 Low Rd"))
+        self.assertEqual(holiday["Start"].isoformat(), "2025-09-19T00:00:00")
+        self.assertEqual(self.rows("voice-memos")[0]["Folder"], "Ideas")
+        self.assertEqual(self.rows("reminders")[0]["Title"], "Buy ink")
+        self.assertEqual(self.rows("safari-history")[0]["Address"], "https://example.com/")
+        self.assertEqual(self.rows("safari-bookmarks"), [
+            {"Title": "Example", "Address": "https://example.com/", "Folder": "News"}])
+        self.assertIn("com.example.app", [r["Bundle ID"] for r in self.rows("apps")])
+
+    def test_search_and_sort(self):
+        table = self.library.table("messages")
+        self.assertEqual(table.select("BOOK CLUB"), [3, 4])
+        self.assertEqual(table.select(sort=0, down=True), [4, 3, 2, 1, 0])
+        self.assertEqual(table.select(sort=9)[-1], 4)
+
+    def test_browse(self):
+        browser = Browser(self.backup)
+        self.assertIn({"name": "MediaDomain", "count": 1}, browser.list()["folders"])
+        found = browser.list("CameraRollDomain", "Media/DCIM/100APPLE")
+        self.assertEqual([f["name"] for f in found["files"]], ["IMG_0001.MOV", "IMG_0001.PNG"])
+        self.assertEqual(found["files"][1]["size"], len(make_backup.PNG))
+        self.assertEqual(browser.list("CameraRollDomain", "Media")["folders"],
+                         [{"name": "DCIM", "count": 2}, {"name": "PhotoData", "count": 3}])
+        found = {f["path"]: f["id"] for f in browser.list(search=".")["files"]}
+        kinds = {}
+        for path, file_id in found.items():
+            kinds[path] = browser.inspect(file_id)
+        self.assertEqual(kinds["Library/SMS/Attachments/ab/01/G/pic.png"]["kind"], "image")
+        self.assertIn('"count": 3', kinds["Library/Preferences/com.example.app.plist"]["text"])
+        self.assertEqual(kinds["Documents/readme.txt"]["text"], "Plain text \u00e9")
+        blob, = browser.list(search="blob.bin")["files"]
+        self.assertIn("000040  40 41 42", browser.inspect(blob["id"])["text"])
+        sms = kinds["Library/SMS/sms.db"]
+        self.assertIn(["message", 5], sms["tables"])
+        table = browser.database_table(sms["id"], "message")
+        self.assertEqual(len(table.rows), 5)
+        with self.assertRaises(backups.BackupError):
+            browser.database_table(sms["id"], 'message" --')
+
+    def export(self, run):
+        out = tempfile.TemporaryDirectory()
+        self.addCleanup(out.cleanup)
+        result = run(out.name)
+        self.assertEqual(os.listdir(out.name), [os.path.basename(result["folder"])])
+        files = {}
+        for folder, _, names in os.walk(result["folder"]):
+            for name in names:
+                path = os.path.join(folder, name)
+                with open(path, "rb") as f:
+                    files[os.path.relpath(path, result["folder"]).replace(os.sep, "/")] = f.read()
+        return result, files
+
+    def test_export_lists(self):
+        chosen = [(self.library.table(k.key), None) for k in KINDS]
+        result, files = self.export(lambda out: data_export.tables(self.backup, chosen, out))
+        self.assertEqual(files["Messages files/pic.png"], make_backup.PNG)
+        self.assertEqual(files["WhatsApp files/x.png"], make_backup.PNG)
+        self.assertIn("Voicemail files/7.amr", files)
+        rows = list(csv.DictReader(io.StringIO(files["Messages.csv"].decode("utf-8-sig"))))
+        self.assertEqual((rows[3]["Text"], rows[3]["Address"]), ("'=1+1", "+15550100"))
+        self.assertEqual(rows[2]["Exported files"], "Messages files/pic.png")
+        self.assertIn("gone.mov: not in the backup", files["Export report.txt"].decode())
+        self.assertEqual(len(result["incomplete"]), 1)
+        _, files = self.export(lambda out: data_export.tables(
+            self.backup, [(self.library.table("messages"), [3])], out, "json", False))
+        self.assertEqual([m["Text"] for m in json.loads(files["Messages.json"])], ["=1+1"])
+
+    def test_export_files(self):
+        entries = self.backup.files("AppDomain-com.example.app")
+        result, files = self.export(lambda out: data_export.files(self.backup, entries, out))
+        self.assertEqual(result["files"], len(entries) - 1)
+        self.assertEqual(sorted(files), [
+            "AppDomain-com.example.app/Documents/README.txt", "AppDomain-com.example.app/Documents/blob.bin",
+            "AppDomain-com.example.app/Documents/readme (2).txt",
+            "AppDomain-com.example.app/Library/Preferences/com.example.app.plist", "Export report.txt"])
+        self.assertIn("unsafe path", files["Export report.txt"].decode())
+        self.assertEqual(len(self.backup.files("CameraRollDomain", "Media/DCIM")), 2)
+        self.assertEqual(len(self.backup.files("CameraRollDomain", "Media/DCI")), 0)
+
+    def test_backup_is_unchanged(self):
+        self.test_every_kind_is_found()
+        self.test_browse()
+        self.assertEqual(snapshot(self.root), self.before)
+
+
+class EncryptedData(Data):
+    password = PASSWORD
+
+
+class NoOtherData(unittest.TestCase):
+    def test_absent_and_damaged(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = os.path.join(temp, "device")
+            make_backup.build(path, {("HomeDomain", "Library/SMS/sms.db"): b"not a database" * 100})
+            backup = backups.Backup(path)
+            self.addCleanup(backup.close)
+            library = Library(backup)
+            self.assertEqual([k["key"] for k in library.kinds() if k["present"]], ["messages", "apps"])
+            self.assertIn("could not be read", library.table("messages").warnings[0])
+            self.assertEqual(library.table("calls").warnings, ["Not in this backup."])
+
+
 class PlainOldColumns(Plain):
     era = "old"
 
@@ -355,6 +513,24 @@ class Server(WithBackup):
         with tempfile.TemporaryDirectory() as out:
             done = call("export", {"keys": [note["key"]], "destination": out, "format": "html"})[1]
             self.assertEqual(done["exported"], 1)
+            done = call("dump", {"what": "list", "kind": "messages", "search": "hello", "format": "csv",
+                                 "destination": out})[1]
+            self.assertEqual(done["exported"], 1)
+        listed = call("backups", {"path": os.path.dirname(self.root)})[1]
+        self.assertEqual((listed["backups"], listed["folders"]), ([], [self.root]))
+        self.assertTrue(all(k["present"] for k in opened["kinds"]))
+        table = call("table", {"kind": "messages", "sort": 0, "down": True})[1]
+        self.assertEqual((table["total"], table["rows"][0][5]), (5, "Deleted one"))
+        row = call("row", {"kind": "messages", "row": 2})[1]
+        self.assertEqual([bool(f["id"]) for f in row["files"]], [True, False])
+        self.assertEqual(call("inspect", {"id": row["files"][0]["id"]})[1]["type"], "image/png")
+        self.assertEqual(call("inspect", {"id": "../../etc/passwd"})[1]["type"], "BackupError")
+        connection = http.client.HTTPConnection("127.0.0.1", port)
+        for token, status in (("wrong", 403), (app.token, 200)):
+            connection.request("POST", "/api/content", json.dumps({"id": row["files"][0]["id"]}), {"X-Token": token})
+            reply = connection.getresponse()
+            self.assertEqual((reply.status, reply.read() == make_backup.PNG), (status, status == 200))
+        connection.close()
 
 
 class CommandLine(WithBackup):
@@ -389,6 +565,20 @@ class CommandLine(WithBackup):
             status, _, err = self.run_cli("export", self.path, "--password-stdin", "-o", temp)
             self.assertEqual(status, 3)
             self.assertIn("Locked note", err)
+
+    def test_data_and_dump(self):
+        status, out, _ = self.run_cli("data", self.path, "--password-stdin")
+        self.assertEqual(status, 0)
+        self.assertRegex(out, r"messages +5")
+        with tempfile.TemporaryDirectory() as temp:
+            args = ["dump", self.path, "--password-stdin", "-o", temp]
+            status, out, _ = self.run_cli(*args, "--kind", "contacts", "--kind", "calls", "-f", "json")
+            self.assertEqual((status, sorted(os.listdir(out.strip()))),
+                             (0, ["Calls.json", "Contacts.json", "Export report.txt"]))
+        with tempfile.TemporaryDirectory() as temp:
+            args = ["dump", self.path, "--password-stdin", "-o", temp, "--kind", "files"]
+            self.assertEqual(self.run_cli(*args, "--domain", "CameraRollDomain", "--path", "Media/DCIM/")[0], 0)
+            self.assertEqual(self.run_cli(*args, "--path", "Media")[0], 1)
 
     def test_debug(self):
         with tempfile.TemporaryDirectory() as temp:

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Make a synthetic iPhone backup with sample notes.
+"""Make a synthetic iPhone backup with sample notes and other data.
 
 Usage: uv run python tests/make_backup.py FOLDER [PASSWORD]
 """
@@ -278,6 +278,127 @@ def sample_files(era="new"):
     return files
 
 
+def attributed(text):
+    """An archived attributed string laid out as Messages stores it."""
+    data = text.encode("utf-8")
+    size = bytes([len(data)]) if len(data) < 0x80 else b"\x81" + struct.pack("<H", len(data))
+    return (b"\x04\x0bstreamtyped\x81\xe8\x03\x84\x01@\x84\x84\x84\x12NSAttributedString\x00\x84\x84\x08NSObject"
+            b"\x00\x85\x92\x84\x84\x84\x08NSString\x01\x94\x84\x01+" + size + data + b"\x86\x84\x02iI\x01")
+
+
+def other_files():
+    """Databases and files of the other kinds of data."""
+    day = 86400
+    t = 780000000               # 2025-09-19 UTC, in seconds from 2001
+    files = {}
+
+    def put(domain, path, tables):
+        with tempfile.TemporaryDirectory() as temp:
+            files[domain, path], files[domain, path + "-wal"] = database(os.path.join(temp, "d"), tables)
+
+    put("HomeDomain", "Library/AddressBook/AddressBook.sqlitedb", {
+        "ABPerson": [
+            {"ROWID": 1, "First": "Ada", "Last": "Lovelace", "Organization": "Engines Ltd",
+             "Birthday": str(-97 * 365.25 * day), "CreationDate": t, "ModificationDate": t},
+            {"ROWID": 2, "First": None, "Last": None, "Organization": "Dentist"}],
+        "ABMultiValueLabel": [{"value": "_$!<Mobile>!$_"}, {"value": "work"}],
+        "ABMultiValue": [
+            {"UID": 1, "record_id": 1, "property": 3, "label": 1, "value": "07700 900123"},
+            {"UID": 2, "record_id": 1, "property": 4, "label": 2, "value": "Ada@example.com"},
+            {"UID": 3, "record_id": 1, "property": 5, "label": 2, "value": None},
+            {"UID": 4, "record_id": 2, "property": 3, "label": None, "value": "+44 20 7946 0000"}],
+        "ABMultiValueEntry": [{"parent_id": 3, "key": 1, "value": "1 High St"},
+                              {"parent_id": 3, "key": 2, "value": "London"}]})
+    put("HomeDomain", "Library/SMS/sms.db", {
+        "handle": [{"ROWID": 1, "id": "+447700900123"}, {"ROWID": 2, "id": "ada@example.com"},
+                   {"ROWID": 3, "id": "+15550100"}],
+        "chat": [{"ROWID": 1, "chat_identifier": "+447700900123", "display_name": None},
+                 {"ROWID": 2, "chat_identifier": "chat99", "display_name": "Book club"}],
+        "chat_handle_join": [{"chat_id": 1, "handle_id": 1}, {"chat_id": 2, "handle_id": 2},
+                             {"chat_id": 2, "handle_id": 3}],
+        "chat_message_join": [{"chat_id": 1, "message_id": m} for m in (1, 2, 3)]
+                             + [{"chat_id": 2, "message_id": 4}],
+        "chat_recoverable_message_join": [{"chat_id": 2, "message_id": 5, "delete_date": (t + 9) * 10**9}],
+        "message": [
+            {"ROWID": 1, "date": t * 10**9, "date_read": (t + 5) * 10**9, "text": "Hello \U0001F44B", "service": "iMessage",
+             "is_from_me": 0, "handle_id": 1, "item_type": 0, "associated_message_type": 0},
+            {"ROWID": 2, "date": (t + 1) * 10**9, "attributedBody": attributed("Long " * 60 + "end \u00e9"),
+             "service": "iMessage", "is_from_me": 1, "handle_id": 1},
+            {"ROWID": 3, "date": (t + 2) * 10**9, "text": "\ufffc", "is_from_me": 0, "handle_id": 1},
+            {"ROWID": 4, "date": (t + 3) * 10**9, "text": "=1+1", "is_from_me": 0, "handle_id": 3},
+            {"ROWID": 5, "date": (t + 4) * 10**9, "text": "Deleted one", "is_from_me": 0, "handle_id": 2}],
+        "attachment": [
+            {"ROWID": 1, "filename": "~/Library/SMS/Attachments/ab/01/G/pic.png", "transfer_name": "pic.png"},
+            {"ROWID": 2, "filename": "/var/mobile/Library/SMS/Attachments/ab/01/G/gone.mov", "transfer_name": "gone.mov"}],
+        "message_attachment_join": [{"message_id": 3, "attachment_id": 1}, {"message_id": 3, "attachment_id": 2}]})
+    files["MediaDomain", "Library/SMS/Attachments/ab/01/G/pic.png"] = PNG
+    shared = "AppDomainGroup-group.net.whatsapp.WhatsApp.shared"
+    put(shared, "ChatStorage.sqlite", {
+        "ZWACHATSESSION": [{"Z_PK": 1, "ZPARTNERNAME": "Grace", "ZCONTACTJID": "447700900999@s.whatsapp.net"},
+                           {"Z_PK": 2, "ZPARTNERNAME": "Family", "ZCONTACTJID": "1@g.us"}],
+        "ZWAGROUPMEMBER": [{"Z_PK": 1, "ZMEMBERJID": "447700900123@s.whatsapp.net", "ZCONTACTNAME": None}],
+        "ZWAMESSAGE": [
+            {"Z_PK": 1, "ZMESSAGEDATE": t + 0.5, "ZISFROMME": 0, "ZTEXT": "Hi", "ZCHATSESSION": 1,
+             "ZFROMJID": "447700900999@s.whatsapp.net", "ZGROUPMEMBER": None},
+            {"Z_PK": 2, "ZMESSAGEDATE": t + 1.5, "ZISFROMME": 0, "ZTEXT": None, "ZCHATSESSION": 2,
+             "ZFROMJID": "1@g.us", "ZGROUPMEMBER": 1}],
+        "ZWAMEDIAITEM": [{"ZMESSAGE": 2, "ZMEDIALOCALPATH": "Media/1@g.us/a/b/x.png", "ZTITLE": "Caption"}]})
+    files[shared, "Message/Media/1@g.us/a/b/x.png"] = PNG
+    put("HomeDomain", "Library/CallHistoryDB/CallHistory.storedata", {"ZCALLRECORD": [
+        {"ZDATE": t, "ZDURATION": 65.4, "ZADDRESS": b"07700900123", "ZORIGINATED": 0, "ZANSWERED": 1,
+         "ZCALLTYPE": 1, "ZSERVICE_PROVIDER": "com.apple.Telephony"},
+        {"ZDATE": t + 100, "ZDURATION": 0, "ZADDRESS": "+15550100", "ZORIGINATED": 1, "ZANSWERED": 0,
+         "ZCALLTYPE": 8}]})
+    put("HomeDomain", "Library/Voicemail/voicemail.db", {"voicemail": [
+        {"ROWID": 7, "date": t + 978307200, "sender": "+442079460000", "duration": 12, "trashed_date": 0}]})
+    files["HomeDomain", "Library/Voicemail/7.amr"] = b"#!AMR\n" + bytes(20)
+    files["HomeDomain", "Library/Voicemail/7.transcript"] = plistlib.dumps({"transcriptionString": "Call me back"})
+    put("CameraRollDomain", "Media/PhotoData/Photos.sqlite", {
+        "ZASSET": [
+            {"Z_PK": 1, "ZDATECREATED": t, "ZKIND": 0, "ZDIRECTORY": "DCIM/100APPLE", "ZFILENAME": "IMG_0001.PNG",
+             "ZWIDTH": 60, "ZHEIGHT": 40, "ZDURATION": 0, "ZFAVORITE": 1, "ZHIDDEN": 0, "ZTRASHEDSTATE": 0,
+             "ZLATITUDE": 51.5, "ZLONGITUDE": -0.12},
+            {"Z_PK": 2, "ZDATECREATED": t + day, "ZKIND": 1, "ZDIRECTORY": "DCIM/100APPLE", "ZFILENAME": "IMG_0002.MOV",
+             "ZWIDTH": 1920, "ZHEIGHT": 1080, "ZDURATION": 3725.2, "ZTRASHEDSTATE": 1, "ZTRASHEDDATE": t + 2 * day,
+             "ZLATITUDE": -180, "ZLONGITUDE": -180}],
+        "ZADDITIONALASSETATTRIBUTES": [{"ZASSET": 1, "ZORIGINALFILENAME": "Sunset.png"}]})
+    files["CameraRollDomain", "Media/DCIM/100APPLE/IMG_0001.PNG"] = PNG
+    files["CameraRollDomain", "Media/DCIM/100APPLE/IMG_0001.MOV"] = b"\0\0\0\x14ftypqt  live"
+    files["CameraRollDomain", "Media/PhotoData/Mutations/DCIM/100APPLE/IMG_0001/Adjustments/FullSizeRender.png"] = PNG
+    memos = "AppDomainGroup-group.com.apple.VoiceMemos.shared"
+    put(memos, "Recordings/CloudRecordings.db", {
+        "ZFOLDER": [{"Z_PK": 1, "ZENCRYPTEDNAME": "Ideas"}],
+        "ZCLOUDRECORDING": [{"ZDATE": t, "ZDURATION": 61.0, "ZCUSTOMLABELFORSORTING": "Tune",
+                             "ZPATH": "20250919 120000.m4a", "ZFOLDER": 1}]})
+    files[memos, "Recordings/20250919 120000.m4a"] = b"\0\0\0\x14ftypM4A sound"
+    put("HomeDomain", "Library/Calendar/Calendar.sqlitedb", {
+        "Calendar": [{"ROWID": 1, "title": "Home"}],
+        "Location": [{"ROWID": 1, "title": "Cafe", "address": "2 Low Rd"}],
+        "Identity": [{"ROWID": 1, "display_name": "Ada"}],
+        "Participant": [{"owner_id": 1, "identity_id": 1, "email": "ada@example.com"}],
+        "CalendarItem": [
+            {"ROWID": 1, "summary": "Lunch", "description": "Bring book", "start_date": t, "end_date": t + 3600,
+             "start_tz": "Europe/London", "all_day": 0, "calendar_id": 1, "location_id": 1},
+            {"ROWID": 2, "summary": "Holiday", "start_date": t - t % day, "end_date": t - t % day + day - 1,
+             "start_tz": "_float", "all_day": 1, "calendar_id": 1}]})
+    put("AppDomainGroup-group.com.apple.reminders", "Container_v1/Stores/Data-1.sqlite", {"ZREMCDREMINDER": [
+        {"ZTITLE": "Buy ink", "ZNOTES": "Blue", "ZDUEDATE": t, "ZCOMPLETED": 0, "ZFLAGGED": 1}]})
+    put("HomeDomain", "Library/Safari/History.db", {
+        "history_items": [{"id": 1, "url": "https://example.com/"}],
+        "history_visits": [{"history_item": 1, "visit_time": t + 0.25, "title": "Example"}]})
+    put("HomeDomain", "Library/Safari/Bookmarks.db", {"bookmarks": [
+        {"id": 1, "parent": 0, "title": "News", "url": ""},
+        {"id": 2, "parent": 1, "title": "Example", "url": "https://example.com/"}]})
+    app = "AppDomain-com.example.app"
+    files[app, "Library/Preferences/com.example.app.plist"] = plistlib.dumps(
+        {"count": 3, "token": b"\x01" * 20}, fmt=plistlib.FMT_BINARY)
+    files[app, "Documents/readme.txt"] = "Plain text \u00e9".encode("utf-8")
+    files[app, "Documents/README.txt"] = b"Differs by case"
+    files[app, "Documents/../../escape.txt"] = b"unsafe"
+    files[app, "Documents/blob.bin"] = bytes(range(256))
+    return files
+
+
 def build(folder, files, password=None):
     """Write `files` as an iOS 10+ style backup, encrypted if a password is given."""
     os.makedirs(folder)
@@ -338,4 +459,4 @@ def build(folder, files, password=None):
 if __name__ == "__main__":
     if len(sys.argv) not in (2, 3):
         sys.exit(__doc__)
-    build(sys.argv[1], sample_files(), sys.argv[2] if len(sys.argv) == 3 else None)
+    build(sys.argv[1], {**sample_files(), **other_files()}, sys.argv[2] if len(sys.argv) == 3 else None)

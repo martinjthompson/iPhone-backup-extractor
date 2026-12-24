@@ -5,6 +5,7 @@ copied (and decrypted if needed) to a private temporary folder before SQLite
 opens them, so SQLite never touches the backup.
 """
 
+import contextlib
 import datetime
 import hashlib
 import os
@@ -79,6 +80,16 @@ def describe(path):
     if not os.path.isfile(os.path.join(path, "Manifest.db")):
         info["problem"] = "No Manifest.db: incomplete, or made before iOS 10"
     return info
+
+
+def folders(root):
+    """Names of the visible folders in `root`; empty if it cannot be listed."""
+    try:
+        with os.scandir(root) as entries:
+            return sorted((e.name for e in entries if not e.name.startswith(".") and e.is_dir()),
+                          key=str.casefold)
+    except OSError:
+        return []
 
 
 def find_backups(root=DEFAULT_ROOT):
@@ -169,6 +180,15 @@ class BackupFile:
         ref = root.get("EncryptionKey")
         return objects[ref.data]["NS.data"] if ref is not None else None
 
+    def details(self):
+        """(size in bytes, modification time in Unix seconds); None where not recorded."""
+        try:
+            archive = plistlib.loads(self._metadata)
+            root = archive["$objects"][archive["$top"]["root"].data]
+            return root.get("Size"), root.get("LastModified")
+        except Exception:       # malformed records raise many types
+            return None, None
+
 
 class Backup:
     def __init__(self, path, password=None):
@@ -178,6 +198,7 @@ class Backup:
         manifest = _load_plist(os.path.join(self.path, "Manifest.plist"))
         if not manifest:
             raise BackupError("Not an iPhone backup folder: %s" % self.path)
+        self.manifest = manifest
         self.encrypted = bool(manifest.get("IsEncrypted"))
         if self.encrypted:
             if not password:
@@ -190,6 +211,13 @@ class Backup:
         except Exception:
             self.close()
             raise
+
+    def info(self):
+        """Contents of Info.plist; empty if it cannot be read."""
+        try:
+            return _load_plist(os.path.join(self.path, "Info.plist"))
+        except BackupError:
+            return {}
 
     def _open_manifest(self, manifest):
         source = os.path.join(self.path, "Manifest.db")
@@ -232,6 +260,29 @@ class Backup:
     def find(self, domain, path):
         found = self._query("domain = ? AND relativePath = ?", (domain, path))
         return found[0] if found else None
+
+    def by_id(self, file_id):
+        found = self._query("fileID = ?", (file_id,))
+        if not found:
+            raise BackupError("No such file in the backup")
+        return found[0]
+
+    def domains(self):
+        """[(domain, number of files)]"""
+        return self._db.execute("SELECT domain, COUNT(*) FROM Files WHERE flags = 1 "
+                                "GROUP BY domain ORDER BY domain").fetchall()
+
+    def paths(self, domain, prefix=""):
+        """[(file ID, path)] of a domain's files, without their metadata."""
+        return self._db.execute(
+            "SELECT fileID, relativePath FROM Files WHERE flags = 1 AND domain = ? "
+            "AND substr(relativePath, 1, ?) = ? ORDER BY relativePath",
+            (domain, len(prefix), prefix)).fetchall()
+
+    def files(self, domain="", path=""):
+        """Every file in a folder and below, or `path` itself; all domains if `domain` is empty."""
+        return self._query("(?1 = '' OR domain = ?1) AND (?2 = '' OR relativePath = ?2 "
+                           "OR substr(relativePath, 1, length(?2) + 1) = ?2 || '/')", (domain, path))
 
     def find_prefix(self, domain, prefix):
         """Files whose path starts with `prefix` (case-sensitive)."""
@@ -276,6 +327,22 @@ class Backup:
         db = sqlite3.connect(target, check_same_thread=False)
         db.row_factory = sqlite3.Row
         return db
+
+    @contextlib.contextmanager
+    def database(self, entry):
+        """Like open_database, for a BackupFile; the copy is deleted afterwards."""
+        db = self.open_database(entry.domain, entry.path)
+        db.text_factory = lambda data: data.decode("utf-8", "replace")
+        try:
+            yield db
+        finally:
+            path = db.execute("PRAGMA database_list").fetchone()[2]
+            db.close()
+            shutil.rmtree(os.path.dirname(path), ignore_errors=True)
+
+    def temporary_file(self):
+        """Path for a private temporary file, deleted on close."""
+        return os.path.join(tempfile.mkdtemp(dir=self._temp), "file")
 
     def close(self):
         if self._db is not None:

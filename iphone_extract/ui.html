@@ -15,14 +15,34 @@ footer { border: 0; border-top: 1px solid var(--line); }
 h1 { font-size: 1.05em; margin: 0; }
 .grow { flex: 1; }
 button, input, select { font: inherit; padding: .3em .7em; }
-main { flex: 1; min-height: 0; }
+main { flex: 1; min-height: 0; display: flex; }
+main > section { flex: 1; min-width: 0; }
 #start { padding: 1em; max-width: 50em; overflow: auto; height: 100%; }
+.folder { display: block; border: 0; background: none; color: LinkText; padding: .15em 0; text-align: left; cursor: pointer; }
+nav { width: 13em; flex: none; overflow: auto; border-right: 1px solid var(--line); padding: .4em; }
+nav button { display: flex; width: 100%; border: 0; border-radius: .4em; background: none; color: inherit; text-align: left; gap: .5em; cursor: pointer; }
+nav button.current { background: var(--sel); }
+nav button:disabled { color: var(--dim); cursor: default; }
+nav p { margin: .8em .7em .2em; font-size: .9em; }
 .backup { display: flex; width: 100%; gap: 1em; text-align: left; margin: .4em 0; padding: .7em; align-items: center; }
 .dim { color: var(--dim); }
 .bad { color: var(--bad); }
 #message { padding: .6em 1em; border-bottom: 1px solid var(--line); white-space: pre-wrap; max-height: 40vh; overflow: auto; }
-#browse { display: grid; grid-template-columns: minmax(24em, 3fr) 2fr; height: 100%; }
-#list { overflow: auto; border-right: 1px solid var(--line); }
+#browse, #data { display: grid; grid-template-columns: minmax(20em, 3fr) minmax(16em, 2fr); height: 100%; }
+#list, #dataList { overflow: auto; border-right: 1px solid var(--line); }
+#dataList th { white-space: nowrap; }
+#dataList td div { width: max-content; max-width: 24em; overflow-wrap: anywhere; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 4; overflow: hidden; white-space: pre-line; }
+#crumbs { padding: .5em .6em; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }
+#crumbs .folder { display: inline; }
+#more { margin: .8em; }
+#detail { overflow: auto; padding: .8em; overflow-wrap: anywhere; }
+#detail dl { margin: 0 0 1em; }
+#detail dt { color: var(--dim); font-size: .85em; margin-top: .5em; }
+#detail dd { margin: 0; white-space: pre-wrap; }
+#detail img, #detail video { max-width: 100%; max-height: 70vh; display: block; }
+#detail audio { width: 100%; }
+#detail iframe { height: 70vh; }
+#detail pre { white-space: pre-wrap; font: 12px/1.4 ui-monospace, monospace; }
 table { border-collapse: collapse; width: 100%; }
 th { position: sticky; top: 0; background: Canvas; text-align: left; cursor: pointer; }
 th, td { padding: .35em .6em; border-bottom: 1px solid var(--line); vertical-align: top; }
@@ -37,15 +57,17 @@ iframe { width: 100%; height: 100%; border: 0; background: #fff; }
 <header>
   <h1>Notes Extractor</h1>
   <button id="back" hidden>Backups</button>
-  <input id="search" type="search" placeholder="Filter by title or folder" aria-label="Filter" hidden>
+  <input id="search" type="search" placeholder="Filter" aria-label="Filter" hidden>
   <span class="grow"></span>
   <button id="quit">Quit</button>
 </header>
 <div id="message" role="status" hidden></div>
 <main>
+  <nav id="kinds" aria-label="Kinds of data" hidden></nav>
   <section id="start">
     <p>Choose a backup. It is only read, never changed.</p>
     <div id="backups"></div>
+    <div id="folders"></div>
     <p><label>Backup folder<br><input id="path" size="50"></label>
       <button id="look">Look here</button> <button id="pick" hidden>Choose…</button></p>
     <form id="unlock" hidden>
@@ -63,12 +85,21 @@ iframe { width: 100%; height: 100%; border: 0; background: #fff; }
       <tbody id="rows"></tbody></table></div>
     <iframe id="preview" sandbox="" title="Note preview"></iframe>
   </section>
+  <section id="data" hidden>
+    <div id="dataList"><div id="crumbs"></div>
+      <table><thead id="dataHead"></thead><tbody id="dataRows"></tbody></table>
+      <button id="more" hidden>Show more</button></div>
+    <div id="detail"></div>
+  </section>
 </main>
 <footer id="actions" hidden>
   <span id="count"></span><span class="grow"></span>
-  <label>Format <select id="format"><option value="html">HTML</option><option value="pdf">PDF</option><option value="markdown">Markdown</option><option value="enex">ENEX (import to Notes)</option></select></label>
+  <label id="filesToo">Include files <input id="withFiles" type="checkbox" checked></label>
+  <label id="dataFormatLabel">Format <select id="dataFormat"><option value="csv">CSV</option><option value="json">JSON</option></select></label>
+  <label id="formatLabel">Format <select id="format"><option value="html">HTML</option><option value="pdf">PDF</option><option value="markdown">Markdown</option><option value="enex">ENEX (import to Notes)</option></select></label>
   <label>Save in <input id="dest"></label> <button id="pickDest" hidden>Choose…</button>
   <button id="export">Export selected</button>
+  <button id="dump"></button> <button id="dumpAll">Export every list</button>
 </footer>
 <script>
 "use strict";
@@ -76,6 +107,8 @@ const $ = id => document.getElementById(id);
 const token = location.hash.slice(1) || sessionStorage.token || "";
 sessionStorage.token = token;
 history.replaceState(null, "", "/");
+const PREVIEW_LIMIT = 100e6;
+let kind = "notes", view = null, turn = 0, detailTurn = 0, shownUrl = null, encrypted = false;
 let notes = [], selected = new Set(), current = null, opening = null, sort = "modified", down = true;
 
 async function api(name, body = {}) {
@@ -105,14 +138,26 @@ function el(tag, text, cls) {
   return e;
 }
 
+function link(text, action) {
+  const b = el("button", text, "folder");
+  b.onclick = action;
+  return b;
+}
+
+let looks = 0;
 async function look(path) {
-  $("backups").replaceChildren(); $("unlock").hidden = true;
+  const mine = ++looks;
+  $("backups").replaceChildren(); $("folders").replaceChildren(); $("unlock").hidden = true;
   try {
     const data = await api("backups", {path});
+    if (mine !== looks) return;
     $("path").value = data.root;
     $("pick").hidden = $("pickDest").hidden = !data.mac;
     if (!$("dest").value) $("dest").value = data.destination;
-    say(data.backups.length ? "" : "No backups in " + data.root);
+    say(data.backups.length ? "" : "No backups directly in " + data.root);
+    if (data.parent !== data.root || data.folders.length) $("folders").append(el("p", "Other folders", "dim"));
+    if (data.parent !== data.root) $("folders").append(link("↑ " + data.parent, () => look(data.parent)));
+    for (const f of data.folders) $("folders").append(link(f.slice(f.lastIndexOf("/") + 1), () => look(f)));
     for (const b of data.backups) {
       const button = el("button", undefined, "backup"), text = el("span");
       text.append(el("b", b.name), el("br"),
@@ -129,6 +174,7 @@ async function look(path) {
       $("backups").append(button);
     }
   } catch (e) {
+    if (mine !== looks) return;
     if (e.type === "AccessDenied")
       e.message += "\n\nmacOS protects this folder. Either allow Terminal under System Settings > Privacy & Security > Full Disk Access and start again, or copy the backup elsewhere in Finder and choose the copy.";
     if (!$("path").value) {
@@ -137,7 +183,8 @@ async function look(path) {
       $("pick").hidden = $("pickDest").hidden = !navigator.platform.startsWith("Mac");
       if (!$("dest").value) $("dest").value = "~/iPhone Notes";
     }
-    if (path === undefined && e.type === "BackupError") say("There is no standard backup folder on this computer. Enter the folder that holds the backup.");
+    $("folders").append(link("Browse from your home folder", () => look("~")));
+    if (path === undefined && e.type === "BackupError") say("There is no standard backup folder on this computer. Browse to, or enter, the folder that holds the backup.");
     else fail(e);
   }
 }
@@ -149,12 +196,248 @@ async function open(backup, password) {
   if (unread.length) lines.push(unread.length + " of " + notes.length + " notes cannot be read. They are marked in the list.");
   say(lines.join("\n"), true);
   $("preview").srcdoc = ""; current = null;
-  show(true); draw();
+  encrypted = data.encrypted;
+  drawKinds(data.kinds);
+  show(true); chooseKind("notes"); draw();
 }
 function show(browsing) {
-  for (const id of ["browse", "actions", "back", "search"]) $(id).hidden = !browsing;
+  for (const id of ["kinds", "actions", "back", "search"]) $(id).hidden = !browsing;
+  for (const id of ["browse", "data"]) $(id).hidden = true;
   $("start").hidden = browsing;
+  clearDetail();
 }
+
+// Lists other than notes, and files
+
+function drawKinds(kinds) {
+  const add = (key, title, count) => {
+    const b = el("button");
+    b.dataset.kind = key;
+    b.append(el("span", title, "grow"), el("span", count === undefined ? "" : count.toLocaleString(), "dim"));
+    b.onclick = () => { say(""); chooseKind(key); };
+    $("kinds").append(b);
+    return b;
+  };
+  $("kinds").replaceChildren();
+  add("notes", "Notes", notes.length);
+  for (const k of kinds) if (k.present) add(k.key, k.title);
+  add("files", "All files");
+  const absent = kinds.filter(k => !k.present);
+  if (!absent.length) return;
+  $("kinds").append(el("p", "Not in this backup", "dim"));
+  for (const k of absent) add(k.key, k.title).disabled = true;
+  if (!encrypted && absent.some(k => k.encrypted_only))
+    $("kinds").append(el("p", "iPhones save calls and Safari history only in encrypted backups.", "dim"));
+}
+function chooseKind(key) {
+  kind = key;
+  for (const b of $("kinds").querySelectorAll("button")) b.className = b.dataset.kind === key ? "current" : "";
+  const isNotes = key === "notes";
+  $("search").value = "";
+  $("browse").hidden = !isNotes; $("data").hidden = isNotes;
+  for (const id of ["formatLabel", "export"]) $(id).hidden = !isNotes;
+  for (const id of ["dump", "dumpAll"]) $(id).hidden = isNotes;
+  if (isNotes) { $("filesToo").hidden = $("dataFormatLabel").hidden = true; turn++; clearDetail(); draw(); }
+  else if (key === "files") openFolder("", "");
+  else openTable({kind: key});
+}
+function openTable(source, crumbs) {
+  view = {table: true, source, sort: source.file ? null : 0, down: !source.file, start: !source.file};
+  $("crumbs").replaceChildren(...(crumbs || [])); $("crumbs").hidden = !crumbs;
+  load();
+}
+function openFolder(domain, path) {
+  view = {table: false, domain, path};
+  $("search").value = "";
+  const parts = [link("All files", () => openFolder("", ""))];
+  if (domain) parts.push(" / ", link(domain, () => openFolder(domain, "")));
+  const names = path ? path.split("/") : [];
+  names.forEach((n, i) => parts.push(" / ", link(n, () => openFolder(domain, names.slice(0, i + 1).join("/")))));
+  $("crumbs").replaceChildren(...parts); $("crumbs").hidden = false;
+  load();
+}
+function request() {
+  return view.table
+    ? {...view.source, search: $("search").value, sort: view.sort, down: view.down}
+    : {domain: view.domain, path: view.path, search: $("search").value};
+}
+async function load(offset = 0) {
+  const mine = ++turn;
+  for (const id of ["filesToo", "dataFormatLabel"]) $(id).hidden = !view.table;
+  if (!offset) {
+    clearDetail();
+    $("dataHead").replaceChildren(); $("dataRows").replaceChildren(); $("more").hidden = true;
+    $("count").textContent = "Reading…"; $("dump").disabled = true;
+  }
+  let data;
+  try { data = await api(view.table ? "table" : "files", {...request(), offset}); }
+  catch (e) { if (mine === turn) { $("count").textContent = ""; fail(e); } return; }
+  if (mine !== turn) return;
+  if (view.table && view.start) {
+    // Dated lists open newest first, others alphabetically.
+    view.start = false;
+    view.down = data.columns[0][1] === "date";
+    if (!view.down) return load();
+  }
+  $("dump").disabled = false;
+  if (view.table) drawTable(data, offset); else drawFiles(data, offset);
+}
+function heading(names) {
+  const row = el("tr");
+  names.forEach((n, i) => {
+    const th = el("th", n + (view.table && view.sort === i ? (view.down ? " ↓" : " ↑") : ""));
+    if (view.table) th.onclick = () => { view.down = view.sort === i && !view.down; view.sort = i; load(); };
+    row.append(th);
+  });
+  $("dataHead").replaceChildren(row);
+}
+function dataRow(cells, action) {
+  const row = el("tr");
+  for (const [text, cls] of cells) { const td = el("td", undefined, cls); td.append(el("div", text)); row.append(td); }
+  row.onclick = () => {
+    for (const r of $("dataRows").children) r.className = "";
+    row.className = "current";
+    action();
+  };
+  $("dataRows").append(row);
+}
+function display(value, type) {
+  if (value === null || value === undefined) return "";
+  if (type === "date") return when(value);
+  if (type === "duration") {
+    const s = Math.round(value), pad = n => String(n).padStart(2, "0");
+    return (s >= 3600 ? Math.floor(s / 3600) + ":" + pad(Math.floor(s / 60) % 60) : Math.floor(s / 60)) + ":" + pad(s % 60);
+  }
+  return String(value);
+}
+const plural = (n, one, many = one + "s") => n.toLocaleString() + " " + (n === 1 ? one : many);
+function size(bytes) {
+  if (bytes === null || bytes === undefined) return "";
+  const units = ["bytes", "KB", "MB", "GB"];
+  let i = 0;
+  while (bytes >= 1000 && i < 3) { bytes /= 1000; i++; }
+  return (i ? bytes.toFixed(1) : bytes) + " " + units[i];
+}
+function drawTable(data, offset) {
+  if (!offset) {
+    heading(data.columns.map(c => c[0]));
+    if (data.warnings.length) say(data.warnings.join("\n"), true);
+  }
+  for (const [id, ...values] of data.rows)
+    dataRow(values.map((v, i) => [display(v, data.columns[i][1]), data.columns[i][1] === "date" ? "date" : ""]),
+      () => showRow(view.source, id, data.columns));
+  const have = $("dataRows").children.length;
+  $("more").hidden = have >= data.found; $("more").onclick = () => load(have);
+  const filtered = data.found !== data.total;
+  $("count").textContent = data.found.toLocaleString() + (filtered ? " of " + data.total.toLocaleString() : "") + " entries";
+  $("dump").textContent = filtered ? "Export these" : "Export this list";
+  const nav = $("kinds").querySelector(".current .dim");
+  if (view.source.kind && nav) nav.textContent = data.total.toLocaleString();
+}
+function drawFiles(data, offset) {
+  if (!offset) {
+    heading(["Name", "Size", "Modified"]);
+    for (const f of data.folders)
+      dataRow([["📁 " + f.name], [plural(f.count, "file")], [""]],
+        () => view.domain ? openFolder(view.domain, (view.path ? view.path + "/" : "") + f.name) : openFolder(f.name, ""));
+  }
+  const searching = $("search").value;
+  for (const f of data.files)
+    dataRow([[searching ? f.domain + "/" + f.path : f.name], [size(f.size), "date"], [when(f.modified), "date"]], () => showFile(f.id));
+  const have = $("dataRows").children.length - data.folders.length;
+  $("more").hidden = have >= data.total; $("more").onclick = () => load(have);
+  $("count").textContent = plural(data.folders.length, "folder") + ", " + plural(data.total, "file");
+  $("dump").textContent = view.domain ? "Export this folder" : "Export all files";
+  $("dump").disabled = !!searching;
+}
+function clearDetail() {
+  detailTurn++;
+  if (shownUrl) URL.revokeObjectURL(shownUrl);
+  shownUrl = null;
+  $("detail").replaceChildren();
+}
+function facts(pairs) {
+  const list = el("dl");
+  for (const [name, value] of pairs) if (value !== "") list.append(el("dt", name), el("dd", value));
+  return list;
+}
+async function showRow(source, row, columns) {
+  clearDetail();
+  const mine = detailTurn;
+  try {
+    const data = await api("row", {...source, row});
+    if (mine !== detailTurn) return;
+    $("detail").append(facts(data.values.map((v, i) => [columns[i][0], display(v, columns[i][1])])));
+    const place = el("div");
+    for (const f of data.files) {
+      if (f.id) $("detail").append(link(f.name, () => showInside(place, f.id)));
+      else $("detail").append(el("p", f.name + ": not in the backup", "dim"));
+    }
+    $("detail").append(place);
+    const first = data.files.find(f => f.id);
+    if (first) showInside(place, first.id);
+  } catch (e) { if (mine === detailTurn) fail(e); }
+}
+function showFile(id) { clearDetail(); showInside($("detail"), id); }
+async function showInside(place, id) {
+  const mine = ++detailTurn;
+  if (shownUrl) URL.revokeObjectURL(shownUrl);
+  shownUrl = null;
+  place.replaceChildren(el("p", "Reading…", "dim"));
+  let f;
+  try { f = await api("inspect", {id}); }
+  catch (e) { if (mine === detailTurn) place.replaceChildren(el("p", e.message, "bad")); return; }
+  if (mine !== detailTurn) return;
+  const save = el("button", "Export this file");
+  save.onclick = () => dump(save, {what: "files", id});
+  place.replaceChildren(facts([["File", f.name], ["Place in backup", f.domain + "/" + f.path],
+    ["Size", size(f.size)], ["Modified", when(f.modified)]]), save);
+  if (f.problem) place.append(el("p", f.problem, "bad"));
+  if (f.kind === "database") {
+    place.append(el("p", "Tables", "dim"));
+    for (const [name, count] of f.tables)
+      place.append(link(name + (count === null ? "" : " (" + count.toLocaleString() + ")"), () => openDatabaseTable(f, name)));
+  } else if (f.kind === "text") {
+    place.append(el("pre", f.text));
+    if (f.cut) place.append(el("p", "Only the start is shown.", "dim"));
+  } else if (f.kind !== "none") {
+    if (f.size <= PREVIEW_LIMIT) return showMedia(place, f, mine);
+    const button = el("button", "Show anyway (" + size(f.size) + ")");
+    button.onclick = () => { button.remove(); showMedia(place, f, mine); };
+    place.append(" ", button);
+  }
+}
+async function showMedia(place, f, mine) {
+  try {
+    const reply = await fetch("/api/content", {method: "POST", headers: {"X-Token": token}, body: JSON.stringify({id: f.id})});
+    if (reply.headers.get("Content-Type") === "application/json") throw new Error((await reply.json()).error);
+    const blob = await reply.blob();
+    if (mine !== detailTurn) return;
+    shownUrl = URL.createObjectURL(blob);
+    const shown = el({image: "img", audio: "audio", video: "video", pdf: "iframe"}[f.kind]);
+    if (f.kind === "image") shown.alt = f.name;
+    if (f.kind === "audio" || f.kind === "video") shown.controls = true;
+    shown.onerror = () => shown.replaceWith(el("p", "This browser cannot show this format. Export the file to open it in another app.", "dim"));
+    shown.src = shownUrl;
+    place.append(shown);
+  } catch (e) { if (mine === detailTurn) place.append(el("p", e.message, "bad")); }
+}
+function openDatabaseTable(f, table) {
+  if (kind !== "files") chooseKind("files");
+  const folder = f.path.includes("/") ? f.path.slice(0, f.path.lastIndexOf("/")) : "";
+  $("search").value = "";
+  openTable({file: f.id, table}, [link("All files", () => openFolder("", "")), " / ",
+    link(f.domain + (folder ? "/" + folder : ""), () => openFolder(f.domain, folder)), " / ",
+    link(f.name, () => { openFolder(f.domain, folder); showFile(f.id); }), " / " + table]);
+}
+function dump(button, what) {
+  return exporting(button, () => api("dump", {...what, destination: $("dest").value,
+    format: $("dataFormat").value, with_files: $("withFiles").checked}),
+    r => what.what === "files" ? plural(r.files, "file")
+      : plural(r.exported, "entry", "entries") + " and " + plural(r.files, "file"));
+}
+$("dump").onclick = e => dump(e.target, {what: view.table ? "list" : "files", ...request()});
+$("dumpAll").onclick = e => dump(e.target, {what: "all"});
 function shown() {
   const q = $("search").value.toLowerCase();
   return notes.filter(n => (n.title + " " + n.folder).toLowerCase().includes(q)).sort((a, b) => {
@@ -208,19 +491,24 @@ $("unlock").onsubmit = e => {
     () => open(opening, password));
 };
 $("back").onclick = () => { show(false); look($("path").value); };
-$("search").oninput = draw;
+let typing;
+$("search").oninput = () => {
+  if (kind === "notes") return draw();
+  clearTimeout(typing);
+  typing = setTimeout(() => load(), 300);
+};
 $("all").onchange = () => { for (const n of shown()) $("all").checked ? selected.add(n.key) : selected.delete(n.key); draw(); };
 for (const th of document.querySelectorAll("[data-sort]")) th.onclick = () => {
   down = sort === th.dataset.sort ? !down : false; sort = th.dataset.sort; draw();
 };
-$("export").onclick = e => busy(e.target, "Exporting…", async () => {
+const exporting = (button, start, describe) => busy(button, "Exporting…", async () => {
   const timer = setInterval(async () => {
     try { const {progress: [done, total]} = await api("progress"); if (total) say("Exporting " + done + " of " + total + "…"); } catch {}
   }, 700);
   try {
-    const r = await api("export", {keys: [...selected], destination: $("dest").value, format: $("format").value});
+    const r = await start();
     clearInterval(timer);
-    const lines = ["Exported " + r.exported + " notes to " + r.folder];
+    const lines = ["Exported " + describe(r) + " to " + r.folder];
     if (r.skipped.length) lines.push("", "Not exported (" + r.skipped.length + "):", ...r.skipped.map(s => "– " + s.join(": ")));
     if (r.incomplete.length) lines.push("", "Problems (" + r.incomplete.length + "):", ...r.incomplete.map(s => "– " + s.join(": ")));
     say(lines.join("\n"), r.skipped.length + r.incomplete.length > 0);
@@ -229,6 +517,8 @@ $("export").onclick = e => busy(e.target, "Exporting…", async () => {
     $("message").append(el("br"), reveal);
   } finally { clearInterval(timer); }
 });
+$("export").onclick = e => exporting(e.target, () => api("export",
+  {keys: [...selected], destination: $("dest").value, format: $("format").value}), r => r.exported + " notes");
 $("quit").onclick = async () => { try { await api("quit"); } catch {} document.body.replaceChildren(el("p", "Stopped. You can close this tab.")); };
 look();
 </script>
