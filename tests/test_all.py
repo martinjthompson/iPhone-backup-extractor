@@ -176,7 +176,7 @@ class Plain(WithBackup):
                       files["On My iPhone/Notes/Drawings without images.html"].decode())
         self.assertEqual(sum("; redrawn from" in p for p in problems), 2)
         self.assertIn("starts 6472773f756e6b6e", problems[-2])
-        self.assertIn("neither an image nor strokes", problems[-1])
+        self.assertIn("the drawing is empty in the backup", problems[-1])
         report = files["Export report.txt"].decode()
         for title in ("Private thoughts", "Never downloaded", "No data row", "Corrupt"):
             self.assertIn(title, report)
@@ -586,7 +586,7 @@ class CommandLine(WithBackup):
             args = ["debug", self.path, "--password-stdin", "-o", target]
             status, out, _ = self.run_cli(*args)
             self.assertEqual(status, 0)
-            self.assertIn("com.apple.drawing.2: neither an image nor strokes", out)
+            self.assertIn("com.apple.drawing.2: the drawing is empty in the backup", out)
             self.assertIn("starts 6472773f756e6b6e", out)
             with zipfile.ZipFile(target) as archive:
                 report = json.loads(archive.read("report.json"))
