@@ -5,3 +5,7 @@ Notes export */
 .venv/
 dist/
 *-debug*.zip
+/[Bb][Aa][Cc][Kk][Uu][Pp]
+Data export */
+Files export */
+iPhone Recovered/
