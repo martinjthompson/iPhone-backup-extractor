@@ -442,7 +442,11 @@ class Recover(unittest.TestCase):
             return f.read()
 
     def test_second_run_does_nothing(self):
-        plan = self.recovery().plan(recover.KINDS)
+        seen = []
+        plan = self.recovery().plan(recover.KINDS, lambda *step: seen.append(step))
+        self.assertEqual(list(dict.fromkeys(t for _, t in seen)), list(recover.KINDS.values()))
+        self.assertTrue(all(0 <= f <= 1 for f, _ in seen))
+        self.assertGreater(len({f for f, t in seen if t == "Photos"}), 2)
         self.assertFalse(os.path.exists(self.out))
         self.assertEqual(sum(k["new"] for k in plan["kinds"].values()), 16)
         self.assertEqual(self.run_all(), 16)

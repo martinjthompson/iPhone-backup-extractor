@@ -176,6 +176,9 @@ class Recovery:
         self._record = _Record(self.root, backup.device_id())
         self._found = {}
 
+    def _watch(self, part):
+        """Told how much of the current kind is done; replaced while planning."""
+
     # What there is to recover
 
     def items(self, kind):
@@ -226,7 +229,8 @@ class Recovery:
         found = {"photos": ([], []), "videos": ([], [])}
         used = set()
         table = self._library.table("photos")
-        for row in table.rows:
+        for index, row in enumerate(table.rows):
+            self._watch(0.5 + 0.3 * index / len(table.rows))
             date = row.values[0].timestamp() if row.values[0] else None
             kind = "videos" if row.values[1] == "Video" else "photos"
             main = row.files[0][2]
@@ -395,25 +399,41 @@ class Recovery:
     def _pending(self, kind):
         """[(item, parts still to recover)]"""
         pending = []
-        for item in self.items(kind)[0]:
+        items = self.items(kind)[0]
+        for index, item in enumerate(items):
+            self._watch(0.8 + 0.2 * index / len(items))
             self._adopt(item)
             parts = [p for p in item.parts if not self._done(item, p)]
             if parts:
                 pending.append((item, parts))
         return pending
 
-    def plan(self, kinds):
-        """What a run would do, from the backup's index, its databases and the folder."""
+    def plan(self, kinds, progress=lambda fraction, title: None):
+        """What a run would do, from the backup's index, its databases and the folder.
+
+        `progress` is given the fraction done and the title of the kind being checked.
+        """
         result = {}
-        for kind in kinds:
-            items, missing = self.items(kind)
-            pending = self._pending(kind)
-            listed = kind in LISTS and any(i.table for i in items)
-            result[kind] = {"total": len(items), "new": len(pending), "done": len(items) - len(pending),
-                            "bytes": sum(p.size for _, parts in pending for p in parts),
-                            "unavailable": len(missing),
-                            "entries": len(self._rows(kind)) if listed else None}
+        try:
+            for number, kind in enumerate(kinds):
+                def watch(part, number=number, kind=kind):
+                    progress((number + part) / len(kinds), KINDS[kind])
+                self._watch = watch
+                # Copying the databases out of the backup is the first half of each kind.
+                self._backup.on_read = lambda done, total: self._watch(0.5 * done / max(total, 1))
+                self._watch(0)
+                result[kind] = self._plan(kind)
+        finally:
+            del self._backup.on_read, self._watch
         return {"kinds": result, "free": self._free()}
+
+    def _plan(self, kind):
+        items, missing = self.items(kind)
+        pending = self._pending(kind)
+        listed = kind in LISTS and any(i.table for i in items)
+        return {"total": len(items), "new": len(pending), "done": len(items) - len(pending),
+                "bytes": sum(p.size for _, parts in pending for p in parts),
+                "unavailable": len(missing), "entries": len(self._rows(kind)) if listed else None}
 
     def _free(self):
         folder = self.root

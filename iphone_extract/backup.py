@@ -241,6 +241,20 @@ class BackupFile:
             return None, None
 
 
+class _Counted:
+    """A file that reports how much of it has been read, as (done, total) bytes."""
+
+    def __init__(self, source, report):
+        self._source, self._report = source, report
+        self._done, self._total = 0, os.fstat(source.fileno()).st_size
+
+    def read(self, size=-1):
+        data = self._source.read(size)
+        self._done += len(data)
+        self._report(self._done, self._total)
+        return data
+
+
 class Backup:
     def __init__(self, path, password=None):
         self.path = os.path.abspath(path)
@@ -276,6 +290,9 @@ class Backup:
         except BackupError:
             return {}
 
+    def on_read(self, done, total):
+        """Called while a file is copied out; can be replaced to show progress."""
+
     def _open_manifest(self, manifest):
         source = os.path.join(self.path, "Manifest.db")
         target = os.path.join(self._temp, "Manifest.db")
@@ -293,10 +310,10 @@ class Backup:
         except sqlite3.DatabaseError:
             raise BackupError("Manifest.db could not be read")
 
-    @staticmethod
-    def _copy(source, target, key):
+    def _copy(self, source, target, key):
         try:
-            with open(source, "rb") as src, open(target, "wb") as dst:
+            with open(source, "rb") as opened, open(target, "wb") as dst:
+                src = _Counted(opened, self.on_read)
                 if key is None:
                     shutil.copyfileobj(src, dst, 1 << 20)
                 else:

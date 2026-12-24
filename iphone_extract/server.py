@@ -40,6 +40,7 @@ class App:
         self.library = None
         self.browser = None
         self.progress = [0, 0]
+        self.checking = [0, ""]     # fraction and kind, while a recovery is planned
         self.last_export = None
 
     def close(self):
@@ -117,7 +118,14 @@ class App:
                         Options(**request["options"]))
 
     def api_plan(self, request):
-        return self._recovery(request).plan(KINDS)
+        def progress(fraction, title):
+            # Several databases can be read for one kind; the bar does not go back.
+            self.checking = [max(fraction, self.checking[0]), title]
+
+        try:
+            return self._recovery(request).plan(KINDS, progress)
+        finally:
+            self.checking = [0, ""]
 
     def api_recover(self, request):
         def progress(done, total):
@@ -268,7 +276,7 @@ def _handler(app):
             except ValueError:
                 return self._json(400, {"error": "Bad request"})
             if self.path == "/api/progress":
-                return self._json(200, {"progress": app.progress})
+                return self._json(200, {"progress": app.progress, "checking": app.checking})
             if self.path == "/api/quit":
                 self._json(200, {})
                 threading.Thread(target=self.server.shutdown).start()

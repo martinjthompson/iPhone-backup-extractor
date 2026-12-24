@@ -95,7 +95,7 @@ iframe { width: 100%; height: 100%; border: 0; background: #fff; }
       <th class="number">To recover</th><th class="number">Size</th><th class="number">Already recovered</th>
       <th class="number">Not in backup or unreadable</th></tr></thead><tbody id="plan"></tbody></table>
     <p><label>Recover to <input id="recoverTo"></label> <button id="pickRecover" hidden>Choose…</button></p>
-    <p><button id="recoverNow" disabled>Recover</button> <span id="planned" class="dim"></span></p>
+    <p><button id="recoverNow" disabled>Recover</button> <progress id="checked" max="1" value="0" aria-label="Checking the backup" hidden></progress> <span id="planned" class="dim"></span></p>
     <fieldset><legend>Options</legend>
       <label>From <input id="since" type="date"></label>
       <label>To <input id="until" type="date"></label>
@@ -264,10 +264,21 @@ async function preview() {
   const mine = ++planTurn;
   plan = null;
   $("recoverNow").disabled = true;
-  $("planned").textContent = "Checking…"; $("planned").className = "dim";
+  const waiting = "Comparing the backup with the folder";
+  $("planned").textContent = waiting + "…"; $("planned").className = "dim";
+  $("checked").value = 0; $("checked").hidden = false;
+  const timer = setInterval(async () => {
+    try {
+      const {checking: [fraction, title]} = await api("progress");
+      if (mine !== planTurn || $("checked").hidden) return;
+      $("checked").value = fraction;
+      if (title) $("planned").textContent = waiting + ": " + title + ", " + Math.floor(fraction * 100) + "%";
+    } catch {}
+  }, 250);
   try {
     const found = await api("plan", recovery());
     if (mine !== planTurn) return;
+    $("checked").hidden = true;
     plan = found;
     for (const row of $("plan").children) {
       const p = plan.kinds[row.dataset.kind], cells = row.children;
@@ -276,7 +287,9 @@ async function preview() {
       cells[4].textContent = p.done.toLocaleString(); cells[5].textContent = p.unavailable ? p.unavailable.toLocaleString() : "";
     }
     summarise();
-  } catch (e) { if (mine === planTurn) { $("planned").textContent = e.message; $("planned").className = "bad"; } }
+  } catch (e) {
+    if (mine === planTurn) { $("checked").hidden = true; $("planned").textContent = e.message; $("planned").className = "bad"; }
+  } finally { clearInterval(timer); }
 }
 function summarise() {
   const kinds = chosenKinds();
@@ -297,6 +310,7 @@ for (const id of ["since", "until", "layout", "versions", "live", "jpeg", "noteF
   $(id).onchange = preview;
 $("recoverNow").onclick = async e => {
   planTurn++;
+  $("checked").hidden = true;
   await exporting(e.target, () => api("recover", {kinds: chosenKinds(), ...recovery()}), r => {
     const total = name => Object.values(r.counts).reduce((n, c) => n + c[name], 0);
     return plural(total("recovered"), "item") + ", skipped " + total("unchanged").toLocaleString() + " already recovered,";
