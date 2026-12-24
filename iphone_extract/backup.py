@@ -92,27 +92,49 @@ def folders(root):
         return []
 
 
+def _holds_backups(path):
+    """Whether a folder is a backup or directly contains one."""
+    try:
+        return is_backup(path) or any(is_backup(os.path.join(path, n)) for n in os.listdir(path))
+    except OSError:
+        return False
+
+
+def _named_backup(path):
+    """The entry of a folder that is named BACKUP in any case, even if it is a broken link."""
+    try:
+        found = sorted(n for n in os.listdir(path) if n.casefold() == "backup")
+    except OSError:
+        return None
+    found = [os.path.join(path, n) for n in found]
+    return next((f for f in found if not os.path.isfile(f)), None)
+
+
 def enter(path):
-    """`path`, or the BACKUP folder or link in it if there is one."""
-    for _ in range(3):
-        try:
-            names = os.listdir(path)
-        except OSError:
-            break
-        if is_backup(path):
-            break
-        found = [n for n in sorted(names) if n.casefold() == "backup" and os.path.isdir(os.path.join(path, n))]
-        if not found:
-            break
-        path = os.path.join(path, found[0])
-    return path
+    """`path`, or the folder of backups at or up to three folders below its BACKUP folder or link."""
+    if is_backup(path):
+        return path
+    top = _named_backup(path)
+    if top is None:
+        return path
+    level = [top]
+    for _ in range(4):
+        found = next((f for f in level if _holds_backups(f)), None)
+        if found:
+            return found
+        level = [os.path.join(f, n) for f in level for n in folders(f)]
+    return top
 
 
 def default_root():
-    """A BACKUP folder or link in the current folder, or the standard macOS folder."""
+    """Where to look first: BACKUP in the current folder or the program's own, the current
+    folder if it holds backups, or the standard macOS folder."""
     here = os.getcwd()
-    found = enter(here)
-    return found if found != here else DEFAULT_ROOT
+    for folder in (here, os.path.dirname(os.path.dirname(os.path.abspath(__file__)))):
+        found = enter(folder)
+        if found != folder:
+            return found
+    return here if _holds_backups(here) else DEFAULT_ROOT
 
 
 def find_backups(root=DEFAULT_ROOT):
@@ -123,6 +145,12 @@ def find_backups(root=DEFAULT_ROOT):
     except PermissionError:
         raise AccessDenied("macOS refused access to %s" % root)
     except (FileNotFoundError, NotADirectoryError):
+        if os.path.islink(root):
+            raise BackupError("%s is a link to %s, which does not exist or cannot be reached"
+                              % (root, os.readlink(root)))
+        if root == DEFAULT_ROOT:
+            raise BackupError("There is no BACKUP folder in %s, and no standard backup folder on this "
+                              "computer. Browse to, or enter, the folder that holds the backup." % os.getcwd())
         raise BackupError("No such folder: %s" % root)
     if is_backup(root):
         return [describe(root)]

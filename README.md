@@ -24,7 +24,8 @@ Linux. Managed with [uv](https://docs.astral.sh/uv/); no third-party dependencie
 4. Press Recover to copy everything to one folder, or choose a kind of data on the
    left, or "All files", to look through it and export parts.
 
-A folder or link named `BACKUP` in the current folder is opened straight away:
+A folder or link named `BACKUP`, in the current folder or this one, is opened straight
+away. If it holds several backups, the newest is opened and "Backups" lists the others:
 
     ln -s ~/Library/Application\ Support/MobileSync/Backup BACKUP
 

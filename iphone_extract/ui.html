@@ -89,6 +89,7 @@ iframe { width: 100%; height: 100%; border: 0; background: #fff; }
   </section>
   <section id="recover" hidden>
     <h2 id="phone"></h2>
+    <div id="which" class="dim"></div>
     <p class="dim">Choose what to recover. Anything already in the folder and unchanged is skipped.</p>
     <table><thead><tr><th><input id="everyKind" type="checkbox" checked aria-label="Select all kinds"></th><th>Kind</th>
       <th class="number">To recover</th><th class="number">Size</th><th class="number">Already recovered</th>
@@ -204,8 +205,9 @@ async function look(path, exact) {
       };
       $("backups").append(button);
     }
-    // Go straight into the only backup.
-    if (!exact && data.backups.length === 1 && !data.backups[0].problem) $("backups").firstChild.click();
+    // Go straight into the newest backup. The Backups button lists the others.
+    const newest = data.backups.findIndex(b => !b.problem);
+    if (!exact && newest >= 0) $("backups").children[newest].click();
   } catch (e) {
     if (mine !== looks) return;
     if (e.type === "AccessDenied")
@@ -218,8 +220,7 @@ async function look(path, exact) {
       if (!$("recoverTo").value) $("recoverTo").value = "~/iPhone Recovered";
     }
     $("folders").append(link("Browse from your home folder", () => look("~")));
-    if (path === undefined && e.type === "BackupError") say("There is no standard backup folder on this computer. Browse to, or enter, the folder that holds the backup.");
-    else fail(e);
+    fail(e);
   }
 }
 async function open(backup, password) {
@@ -234,6 +235,7 @@ async function open(backup, password) {
   drawKinds(data.kinds);
   recoverable = data.recoverable;
   $("phone").textContent = data.name;
+  $("which").textContent = [when(backup.date), backup.path].filter(Boolean).join(" · ");
   $("jpegLabel").hidden = !data.can_convert;
   $("plan").replaceChildren(...Object.entries(recoverable).map(([key, title]) => {
     const row = el("tr"), cell = el("td"), box = el("input");

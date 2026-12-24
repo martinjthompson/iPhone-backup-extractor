@@ -625,6 +625,16 @@ class BackupFolder(unittest.TestCase):
                 self.assertEqual(os.path.realpath(backups.default_root()), target)
                 os.chdir(temp)
                 os.remove(link)
+            other = os.path.join(temp, "other")
+            os.makedirs(os.path.join(other, "Backup", "MobileSync"))
+            os.symlink(os.path.dirname(device), os.path.join(other, "Backup", "MobileSync", "x"))
+            self.assertEqual(backups.enter(other), os.path.join(other, "Backup", "MobileSync", "x"))
+            os.symlink("nowhere", os.path.join(home, "BACKUP"))
+            with self.assertRaisesRegex(backups.BackupError, "link to nowhere"):
+                backups.find_backups(backups.enter(home))
+            os.chdir(os.path.dirname(device))
+            self.assertEqual(backups.default_root(), os.path.dirname(device))
+            os.chdir(temp)
             self.assertEqual(backups.enter(device), device)
             self.assertEqual(backups.default_root(), backups.DEFAULT_ROOT)
 
