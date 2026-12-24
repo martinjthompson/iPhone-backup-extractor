@@ -8,7 +8,6 @@ import hmac
 import json
 import os
 import secrets
-import signal
 import subprocess
 import sys
 import threading
@@ -174,12 +173,6 @@ def main(open_browser=True):
     print("Notes Extractor is running. If no browser window opens, go to:\n  %s" % url)
     print("Press Ctrl-C or use Quit in the page to stop.", flush=True)
 
-    def stop(*_):
-        raise KeyboardInterrupt
-
-    for name in ("SIGTERM", "SIGHUP"):
-        if hasattr(signal, name):
-            signal.signal(getattr(signal, name), stop)
     if open_browser:
         threading.Thread(target=webbrowser.open, args=(url,), daemon=True).start()
     try:

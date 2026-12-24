@@ -22,6 +22,21 @@ Linux. Managed with [uv](https://docs.astral.sh/uv/); no third-party dependencie
    you to approve it first.
 3. Pick the backup, unlock it if encrypted, select notes, export.
 
+### Command line
+
+    uv run notes-extractor backups
+    uv run notes-extractor list BACKUP
+    uv run notes-extractor export BACKUP -f markdown -o ~/Desktop
+
+`BACKUP` is a backup's folder. Leave it out if the standard macOS folder holds
+only one. `list` and `export` can be narrowed with `--folder TEXT`,
+`--search TEXT` (titles) and `--note ID`. Formats: `html`, `pdf`, `markdown`,
+`enex`. `backups` and `list` accept `--json`. Add `--help` for the rest.
+
+The backup password is prompted for. In scripts, pipe it in with
+`--password-stdin`; it is not accepted as an argument, where other users could
+see it. `export` exits with 0 if complete, 3 if anything was not exported, 1 on error.
+
 ### Mac: access to backups
 
 macOS protects `~/Library/Application Support/MobileSync/Backup`. If access is
@@ -102,7 +117,8 @@ system's AES library. The second makes a sample backup to try.
 - `iphone_extract/notes/`: database (`store.py`), note format (`body.py`), output
   (`render.py`, `enex.py`, `export.py`).
 - `iphone_extract/pdf.py`: HTML to PDF through an installed browser.
-- `iphone_extract/server.py`, `ui.html`: interface.
+- `iphone_extract/server.py`, `ui.html`: browser interface.
+- `iphone_extract/cli.py`: command line.
 
 Another data type would be a new folder beside `notes/`, using `Backup.find`,
 `extract` and `open_database`.

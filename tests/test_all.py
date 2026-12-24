@@ -7,6 +7,7 @@ import http.client
 import io
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import threading
@@ -316,6 +317,51 @@ class Server(WithBackup):
         with tempfile.TemporaryDirectory() as out:
             done = call("export", {"keys": [note["key"]], "destination": out, "format": "html"})[1]
             self.assertEqual(done["exported"], 1)
+
+
+class CommandLine(WithBackup):
+    password = PASSWORD
+
+    def run_cli(self, *args, password=PASSWORD):
+        done = subprocess.run([sys.executable, "-m", "iphone_extract"] + list(args),
+                              input=(password + "\n").encode("utf-8"), cwd=os.path.dirname(HERE),
+                              env=dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUTF8="1"),
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        return done.returncode, done.stdout.decode("utf-8"), done.stderr.decode("utf-8")
+
+    def test_backups(self):
+        status, out, _ = self.run_cli("backups", self.root, "--json")
+        self.assertEqual((status, json.loads(out)[0]["path"]), (0, self.path))
+
+    def test_list(self):
+        status, out, err = self.run_cli("list", self.root, "--password-stdin", "--folder", "WORK")
+        self.assertEqual(status, 0)
+        self.assertRegex(out, r"n12 .*Private thoughts  \[iCloud / Work\]  \(locked\)")
+        self.assertNotIn("Old style", out)
+        _, out, _ = self.run_cli("list", self.path, "--password-stdin", "--json", "--search", "shop")
+        self.assertEqual([n["id"] for n in json.loads(out)], ["n10"])
+
+    def test_export(self):
+        with tempfile.TemporaryDirectory() as temp:
+            args = ["export", self.path, "--password-stdin", "-o", temp, "-f", "markdown"]
+            status, out, _ = self.run_cli(*args, "--note", "n10")
+            self.assertEqual(status, 0)
+            self.assertTrue(os.path.isdir(os.path.join(out.strip(), "iCloud", "Work")))
+        with tempfile.TemporaryDirectory() as temp:
+            status, _, err = self.run_cli("export", self.path, "--password-stdin", "-o", temp)
+            self.assertEqual(status, 3)
+            self.assertIn("Locked note", err)
+
+    def test_errors(self):
+        for args, password, message in (
+                (["list", self.path], PASSWORD, "--password-stdin"),
+                (["list", self.path, "--password-stdin"], "wrong", "not correct"),
+                (["list", self.path, "--password-stdin", "--note", "n999"], PASSWORD, "No such note"),
+                (["list", os.path.join(self.root, "none")], PASSWORD, "No such folder")):
+            status, out, err = self.run_cli(*args, password=password)
+            self.assertEqual((status, out), (1, ""))
+            self.assertIn(message, err)
+            self.assertNotIn("Traceback", err)
 
 
 if __name__ == "__main__":
