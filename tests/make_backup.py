@@ -225,6 +225,7 @@ def sample_files(era="new"):
         {"Z_PK": 50, "ZIDENTIFIER": "DRAW-NEW", "ZTYPEUTI": "com.apple.drawing.2", merged: pencilkit_drawing()},
         {"Z_PK": 51, "ZIDENTIFIER": "DRAW-OLD", "ZTYPEUTI": "com.apple.drawing", merged: older_drawing()},
         {"Z_PK": 53, "ZIDENTIFIER": "DRAW-NONE", "ZTYPEUTI": "com.apple.drawing.2",
+         "ZSIZEWIDTH": 0.0, "ZSIZEHEIGHT": 0.0,
          "ZSERVERRECORDDATA": b"private"},
         {"Z_PK": 52, "ZIDENTIFIER": "DRAW-BAD", "ZTYPEUTI": "com.apple.drawing.2", merged: b"drw?unknown"},
     ]

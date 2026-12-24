@@ -193,7 +193,8 @@ class NotesStore:
         row = next(self.modern.rows(
             "ZICCLOUDSYNCINGOBJECT",
             ["ZTYPEUTI", "ZTYPEUTI1", "ZALTTEXT", "ZURLSTRING", "ZMEDIA",
-             "ZMERGEABLEDATA1", "ZMERGEABLEDATA", "ZMERGEABLEDATA2"],
+             "ZMERGEABLEDATA1", "ZMERGEABLEDATA", "ZMERGEABLEDATA2",
+             "ZSIZEWIDTH", "ZSIZEHEIGHT"],
             "ZIDENTIFIER = ?", (identifier,)), None)
         if row is None:
             return self._problem("attachment record missing (%s)" % (uti or "unknown type"))
@@ -219,7 +220,8 @@ class NotesStore:
             except body.BodyError as e:
                 return self._problem(str(e))
             return self._gallery(children)
-        return self._files(identifier, uti, row["ZMEDIA"], merged)
+        return self._files(identifier, uti, row["ZMEDIA"], merged,
+                           (row["ZSIZEWIDTH"], row["ZSIZEHEIGHT"]))
 
     @staticmethod
     def _problem(message):
@@ -238,7 +240,7 @@ class NotesStore:
             result.problem = "%d of %d scanned pages missing or incomplete" % (missing, len(children))
         return result
 
-    def _files(self, identifier, uti, media_key, merged):
+    def _files(self, identifier, uti, media_key, merged, sized):
         result = Attachment("files")
         media = next(self.modern.rows(
             "ZICCLOUDSYNCINGOBJECT", ["ZIDENTIFIER", "ZFILENAME"], "Z_PK = ?", (media_key,)), None)
@@ -263,7 +265,10 @@ class NotesStore:
             if merged:
                 self._redraw(result, merged, uti)
             elif not previews:
-                result.problem = "neither an image nor strokes are in the backup (%s)" % uti
+                result.problem = (
+                    "the drawing is empty in the backup: no image, strokes or size recorded (%s)"
+                    if sized == (0, 0) else
+                    "neither an image nor strokes are in the backup (%s)") % uti
         elif not previews:
             result.problem = "file not in the backup (%s)" % uti
         return result
