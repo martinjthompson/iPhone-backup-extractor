@@ -13,11 +13,13 @@ class Row:
 
     Dates are datetimes; one without a time zone is a local time or an all-day date.
     """
-    __slots__ = ("values", "files")
+    __slots__ = ("values", "files", "group", "sent")
 
-    def __init__(self, values, files=()):
+    def __init__(self, values, files=(), group="", sent=False):
         self.values = values
         self.files = files      # (name, domain, path)
+        self.group = group      # identifies the conversation of a message
+        self.sent = sent        # by the owner of the phone
 
 
 class Table:

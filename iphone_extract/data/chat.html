@@ -1,0 +1,186 @@
+<!DOCTYPE html>
+<html lang="en-GB">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' file:; media-src 'self' file:">
+<meta name="referrer" content="no-referrer">
+<title>{{title}}</title>
+<style>
+:root { color-scheme: light dark; --line: #8884; --dim: #6b6b6b; --mine: {{colour}}; --other: #8882; }
+@media (prefers-color-scheme: dark) { :root { --dim: #aaa; } }
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body { font: 15px/1.4 -apple-system, system-ui, sans-serif; margin: 0; height: 100vh; display: grid; grid-template-columns: 19em 1fr; }
+button, input { font: inherit; }
+#side { border-right: 1px solid var(--line); display: flex; flex-direction: column; min-height: 0; }
+#top { padding: .7em; border-bottom: 1px solid var(--line); }
+h1 { font-size: 1.1em; margin: 0 0 .4em; }
+#search { width: 100%; padding: .3em .6em; }
+#found { color: var(--dim); font-size: .85em; margin-top: .3em; }
+#list { overflow: auto; flex: 1; }
+#list button { display: block; width: 100%; border: 0; border-bottom: 1px solid var(--line); background: none; color: inherit; text-align: left; padding: .5em .7em; cursor: pointer; }
+#list button.current { background: color-mix(in srgb, var(--mine) 22%, transparent); }
+#list b, #list span { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dim { color: var(--dim); font-size: .85em; }
+#chat { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+#head { padding: .7em 1em; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }
+#messages { overflow: auto; flex: 1; padding: 1em; }
+#earlier { text-align: center; margin-bottom: 1em; }
+.day { text-align: center; color: var(--dim); font-size: .85em; margin: 1.2em 0 .6em; }
+.m { max-width: min(75%, 40em); width: fit-content; margin: .25em 0; }
+.m.mine { margin-left: auto; }
+.b { background: var(--other); border-radius: 1em; padding: .4em .8em; white-space: pre-wrap; overflow-wrap: anywhere; }
+.mine .b { background: var(--mine); color: #fff; }
+.mine .b a { color: inherit; }
+.m.note { max-width: 90%; margin: .5em auto; text-align: center; color: var(--dim); font-size: .85em; white-space: pre-wrap; overflow-wrap: anywhere; }
+.t { color: var(--dim); font-size: .75em; margin: .1em .8em; }
+.mine .t { text-align: right; }
+.f { margin: .2em 0; overflow-wrap: anywhere; }
+.f img, .f video { display: block; max-width: 100%; max-height: 22em; border-radius: .8em; }
+.f img { min-height: 3em; }
+.f audio { display: block; width: 20em; max-width: 100%; }
+@media (max-width: 45em) { body { grid-template-columns: 1fr; grid-template-rows: 35vh 1fr; } #side { border-right: 0; border-bottom: 1px solid var(--line); } }
+</style>
+</head>
+<body>
+<div id="side">
+  <div id="top"><h1>{{title}}</h1>
+    <input id="search" type="search" placeholder="Search names and messages" aria-label="Search names and messages">
+    <div id="found"></div></div>
+  <div id="list"></div>
+</div>
+<div id="chat">
+  <div id="head"></div>
+  <div id="messages"><div id="earlier" hidden><button id="more">Show earlier</button> <button id="every">Show all</button></div><div id="shown"></div></div>
+</div>
+<noscript>This page needs JavaScript to show the messages stored in it.</noscript>
+<script id="data" type="application/json">{{data}}</script>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const {senders, conversations} = JSON.parse($("data").textContent);
+const PAGE = 200;
+let current = null, shown = [], first = 0, query = "", atEnd = true;
+
+function el(tag, text, cls) {
+  const e = document.createElement(tag);
+  if (text !== undefined) e.textContent = text;
+  if (cls) e.className = cls;
+  return e;
+}
+const day = t => new Date(t * 1000).toLocaleDateString([], {weekday: "short", day: "numeric", month: "long", year: "numeric"});
+const time = t => new Date(t * 1000).toLocaleTimeString([], {hour: "2-digit", minute: "2-digit"});
+const count = n => n.toLocaleString() + (n === 1 ? " message" : " messages");
+const matches = m => m[2].toLowerCase().includes(query) || m[3].some(f => f[0].toLowerCase().includes(query));
+const named = c => c.name.toLowerCase().includes(query) || c.id.toLowerCase().includes(query);
+
+function list() {
+  let total = 0;
+  const rows = [];
+  for (const c of conversations) {
+    const hits = query ? c.messages.filter(matches).length : c.messages.length;
+    if (query && !hits && !named(c)) continue;
+    total += hits;
+    const b = el("button"), last = c.messages[c.messages.length - 1][0];
+    b.append(el("b", c.name), el("span", (query ? hits.toLocaleString() + " found" : count(hits)) + (last ? " · " + new Date(last * 1000).toLocaleDateString() : ""), "dim"));
+    if (c === current) b.className = "current";
+    b.onclick = () => open(c, b);
+    rows.push(b);
+  }
+  $("list").replaceChildren(...rows);
+  $("found").textContent = query ? count(total) + " found" : rows.length.toLocaleString() + " conversations, " + count(total);
+}
+function open(c, button, everything) {
+  current = c;
+  for (const b of $("list").children) b.className = b === button ? "current" : "";
+  const hits = query && !everything ? c.messages.filter(matches) : [];
+  shown = hits.length ? hits : c.messages;
+  $("head").replaceChildren(el("b", c.name), " ", el("span", (c.id && c.id !== c.name ? c.id + " · " : "")
+    + (hits.length ? hits.length.toLocaleString() + " of " : "") + count(c.messages.length), "dim"));
+  if (hits.length) {
+    const all = el("button", "Show the whole conversation");
+    all.onclick = () => open(c, button, true);
+    $("head").append(" ", all);
+  }
+  $("shown").replaceChildren();
+  first = shown.length;
+  atEnd = true;
+  earlier(PAGE);
+  toEnd();
+}
+function toEnd() { $("messages").scrollTop = $("messages").scrollHeight; }
+function earlier(n) {
+  // Drawn from the newest back, keeping the reader's place.
+  const from = Math.max(0, first - n), part = document.createDocumentFragment();
+  const old = $("shown").firstElementChild;
+  let last = null;
+  for (let i = from; i < first; i++) {
+    const m = shown[i], d = m[0] ? day(m[0]) : "No date";
+    if (d !== last) part.append(el("div", d, "day"));
+    last = d;
+    part.append(draw(m));
+  }
+  if (old && old.className === "day" && old.textContent === last) old.remove();
+  const below = $("messages").scrollHeight - $("messages").scrollTop;
+  $("shown").prepend(part);
+  first = from;
+  $("earlier").hidden = first === 0;
+  $("every").textContent = "Show all " + shown.length.toLocaleString();
+  $("messages").scrollTop = $("messages").scrollHeight - below;
+}
+function draw(m) {
+  const [when, sender, text, files, flags] = m;
+  if (flags & 1 && !files.length) return el("div", (sender < 0 ? "Me" : senders[sender]) + ": " + (text || "conversation changed"), "m note");
+  const box = el("div", undefined, sender < 0 ? "m mine" : "m");
+  for (const f of files) box.append(file(f));
+  if (text) box.append(linked(text));
+  box.append(el("div", [sender < 0 ? "" : senders[sender], when ? time(when) : "", flags & 2 ? "deleted on the phone" : ""].filter(Boolean).join(" · "), "t"));
+  return box;
+}
+function linked(text) {
+  const b = el("div", undefined, "b");
+  let at = 0;
+  for (const found of text.matchAll(/https?:\/\/[^\s<>"]+/g)) {
+    b.append(text.slice(at, found.index));
+    const a = el("a", found[0]);
+    a.href = found[0]; a.target = "_blank"; a.rel = "noopener noreferrer";
+    b.append(a);
+    at = found.index + found[0].length;
+  }
+  b.append(text.slice(at));
+  return b;
+}
+function file([name, type, path, jpeg]) {
+  const box = el("div", undefined, "f");
+  if (!path) { box.append(el("span", name + ": not recovered", "dim")); return box; }
+  const link = (text) => { const a = el("a", text); a.href = path; a.target = "_blank"; a.rel = "noopener"; return a; };
+  const tag = {i: "img", v: "video", a: "audio"}[type];
+  if (!tag) { box.append(link("📎 " + name)); return box; }
+  const media = el(tag);
+  media.onerror = () => box.replaceChildren(link("📎 " + name));     // a format this browser cannot show
+  if (type === "i") {
+    media.loading = "lazy"; media.alt = name;
+    media.onload = () => { if (atEnd) toEnd(); };
+    const a = link(""); a.append(media); box.append(a);
+  } else {
+    media.controls = true; media.preload = "none";
+    box.append(media, link(name));
+    box.lastChild.className = "dim";
+  }
+  media.src = jpeg || path;
+  return box;
+}
+$("messages").onwheel = $("messages").ontouchmove = $("messages").onkeydown = $("messages").onpointerdown = () => { atEnd = false; };
+$("more").onclick = () => earlier(PAGE);
+$("every").onclick = () => earlier(shown.length);
+let typing;
+$("search").oninput = () => {
+  clearTimeout(typing);
+  typing = setTimeout(() => { query = $("search").value.trim().toLowerCase(); list(); }, 250);
+};
+list();
+if (conversations.length) open(conversations[0], $("list").firstChild);
+</script>
+</body>
+</html>

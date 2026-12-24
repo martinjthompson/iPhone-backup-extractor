@@ -458,11 +458,11 @@ class Recover(unittest.TestCase):
         self.assertIn("Notes: recovering 9 of 9", [t for _, _, t in seen])
         names = self.names()
         for name in ("IMG_0001.PNG", "IMG_0001.MOV", "IMG_0001 edited.png", "Tune.m4a", "Attachments.html",
-                     "Attachments files/Report.pdf", "Messages.csv", "Messages files/pic.png",
-                     "WhatsApp.csv", "Contacts.csv", "Recovery report.txt"):
+                     "Attachments files/Report.pdf", "Messages.html", "Messages files/pic.png",
+                     "WhatsApp.html", "Contacts.csv", "Recovery report.txt"):
             self.assertIn(name, names)
         self.assertEqual(self.read("IMG_0001.PNG"), make_backup.PNG)
-        self.assertIn(b"Messages files/pic.png", self.read("Messages.csv"))
+        self.assertIn(b"Messages%20files/pic.png", self.read("Messages.html"))
         self.assertEqual(os.stat(os.path.join(self.out, "IMG_0001.PNG")).st_mtime, 780000000 + 978307200)
         before = snapshot(self.out)
         self.open()             # a later backup without changes
@@ -518,7 +518,7 @@ class Recover(unittest.TestCase):
         self.assertEqual(self.run_all(["notes"]), 0)
         self.open(modified={("HomeDomain", "Library/SMS/sms.db"): 1760000000})
         self.assertEqual(self.run_all(["messages"]), 1)
-        self.assertNotIn("Messages (2).csv", self.names())
+        self.assertNotIn("Messages (2).html", self.names())
 
     def test_lost_record(self):
         self.run_all(["photos", "voice-memos", "notes"])
@@ -587,6 +587,33 @@ class Recover(unittest.TestCase):
         for bad in ({"since": "1 May"}, {"since": "2025-02-01", "until": "2025-01-01"}, {"layout": "x"}):
             with self.assertRaises(backups.BackupError):
                 recover.Options(**bad)
+
+    def test_conversation_page(self):
+        self.files["HomeDomain", "Library/SMS/sms.db"], self.files["HomeDomain", "Library/SMS/sms.db-wal"] = (
+            make_backup.database(os.path.join(self.temp, "x"), {
+                "handle": [{"ROWID": 1, "id": "+15550100"}],
+                "chat": [{"ROWID": 1, "chat_identifier": "+15550100"}, {"ROWID": 2, "chat_identifier": "+15550100"}],
+                "chat_message_join": [{"chat_id": 1, "message_id": 1}, {"chat_id": 2, "message_id": 2}],
+                "message": [
+                    {"ROWID": 1, "date": 2 * 10**9, "text": "</script><img src=x onerror=alert(1)>{{title}}", "is_from_me": 0, "handle_id": 1},
+                    {"ROWID": 2, "date": 10**9, "text": "first", "is_from_me": 1, "handle_id": 1}]}))
+        self.open()
+        self.run_all(["messages", "whatsapp", "contacts"], layout="type")
+        self.assertIn("Contacts/Contacts.csv", self.names())
+        page = self.read("Messages/Messages.html").decode()
+        self.assertEqual(page.count("</script>"), 2)
+        data = json.loads(page.split('type="application/json">')[1].split("</script>")[0])
+        talk, = data["conversations"]        # SMS and iMessage with one person are together
+        self.assertEqual([m[2] for m in talk["messages"]], ["first", "</script><img src=x onerror=alert(1)>{{title}}"])
+        self.assertEqual([m[1] for m in talk["messages"]], [-1, 0])
+        page = self.read("WhatsApp/WhatsApp.html").decode()
+        self.assertIn('"WhatsApp%20files/x.png"', page)
+        os.remove(os.path.join(self.out, "WhatsApp/WhatsApp files/x.png"))
+        self.assertEqual(self.run_all(["whatsapp"], layout="type"), 2)     # the file and the page
+        self.assertEqual(self.run_all(["whatsapp"], layout="type"), 0)
+        self.run_all(["whatsapp"], layout="type", list_format="csv")
+        self.assertIn("WhatsApp/WhatsApp.csv", self.names())
+        self.assertIn("WhatsApp/WhatsApp.html", self.names())
 
     def test_jpeg_copies(self):
         heic = "Media/DCIM/100APPLE/IMG_0009.HEIC"

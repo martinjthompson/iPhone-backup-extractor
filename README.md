@@ -97,6 +97,11 @@ and how much space each kind needs, what will be skipped, and the free space.
 - **Dates:** files get the date the photo or recording was made, or the note was modified.
 - **Size check:** each copied file is compared with the size in the backup's index.
   Differences are reported. This does not check the content.
+- **Messages and WhatsApp** are each one web page, `Messages.html` and `WhatsApp.html`, with
+  every conversation and a search. Photos, videos and other files are linked, not inside the
+  page, so keep it beside its files if you move it. Times are in the time zone of the computer
+  that opens it. `--list-format csv` or `json` gives a table instead. Contacts are CSV or JSON.
+  HEIC photos show only in browsers that support them, such as Safari, or with `--jpeg`.
 - **Period:** `--from` and `--to`, inclusive. Items without a date are left out, except contacts.
 - **Layout:** `--layout together`, `type` or `month`. Attachments of notes and messages are in
   folders beside them. Items already recovered stay where they are.
@@ -205,7 +210,8 @@ system's AES library. The second makes a sample backup to try.
 - `iphone_extract/backup.py`: finds, unlocks and reads backups. Knows nothing about Notes.
 - `iphone_extract/data/`: other data. `kinds.py` reads each kind, `files.py` browses
   files, `export.py` writes CSV, JSON and files, `recover.py` recovers to one folder,
-  `progress.py` estimates the time left, `table.py` holds a list.
+  `chat.py` and `chat.html` make the page of conversations, `progress.py` estimates the time
+  left, `table.py` holds a list.
 - `iphone_extract/database.py`: reads tables whose columns vary.
 - `iphone_extract/crypto.py`: AES through CommonCrypto (macOS) or libcrypto.
 - `iphone_extract/notes/`: database (`store.py`), note format (`body.py`), output

@@ -28,6 +28,7 @@ from ..backup import BackupError
 from ..notes import body
 from ..notes import export as notes_export
 from ..notes.store import OK
+from . import chat
 from . import export as data_export
 from .kinds import BY_KEY
 from .progress import Progress
@@ -35,6 +36,7 @@ from .progress import Progress
 KINDS = {"photos": "Photos", "videos": "Videos", "notes": "Notes", "voice-memos": "Voice memos",
          "messages": "Messages", "whatsapp": "WhatsApp", "contacts": "Contacts"}
 LISTS = ("messages", "whatsapp", "contacts")
+LIST_FORMATS = ("html", "csv", "json")
 LAYOUTS = ("together", "type", "month")
 VERSIONS = ("both", "original", "edited")
 NOTE_FORMATS = tuple(notes_export.PAGES)
@@ -65,9 +67,9 @@ def _day(text):
 
 class Options:
     def __init__(self, layout="together", since="", until="", versions="both", live=True, jpeg=False,
-                 note_format="html", list_format="csv"):
+                 note_format="html", list_format="html"):
         for value, allowed in ((layout, LAYOUTS), (versions, VERSIONS), (note_format, NOTE_FORMATS),
-                               (list_format, data_export.FORMATS)):
+                               (list_format, LIST_FORMATS)):
             if value not in allowed:
                 raise BackupError("Unknown option: %s" % value)
         if jpeg and not can_convert():
@@ -366,10 +368,15 @@ class Recovery:
             for source in sources + BY_KEY["contacts"].find(self._backup):    # names come from contacts
                 for entry in (source, self._backup.find(source.domain, source.path + "-wal")):
                     state.append(list(entry.details()) if entry else None)
+            file_format = self._options.list_format
+            if file_format == "html" and kind == "contacts":
+                file_format = "csv"         # the page is for conversations
+            if file_format == "html":
+                state += [chat.VERSION, self._options.jpeg]
             period = self._options.period if kind != "contacts" else ""
             items.append(Item(kind, "list/%s/%s" % (kind, period),
                               self._place(kind, " ".join(filter(None, [table.title, period])), None),
-                              None, [Part("." + self._options.list_format, state)], table=table))
+                              None, [Part("." + file_format, state)], table=table))
         return items, missing
 
     # What has been recovered already
@@ -437,6 +444,8 @@ class Recovery:
             self._compared(index, len(items), 0.8, 0.2)
             self._adopt(item)
             parts = [p for p in item.parts if not self._done(item, p)]
+            if item.table and pending:
+                parts = item.parts          # it refers to the attachments, which come before it
             if parts:
                 pending.append((item, parts))
         return pending
@@ -652,7 +661,7 @@ class Recovery:
                                            os.path.basename(stem),
                                            notes_export.PAGES[self._options.note_format], printer)
         if item.table:
-            return self._write_list(item, target)
+            return self._write_list(item, part, stem, target)
         problems = []
         if part.jpeg:
             source = self._backup.temporary_file()
@@ -675,19 +684,29 @@ class Recovery:
                 pass
         return problems
 
-    def _write_list(self, item, target):
-        copies = {}
+    def _write_list(self, item, list_part, stem, target):
+        copies, jpegs = {}, {}
         for attachment in self.items(item.kind)[0]:
             for part in attachment.parts:
-                known = self._record.part(attachment, part) if part.entry and not part.jpeg else None
+                known = self._record.part(attachment, part) if part.entry else None
                 if known:
-                    copies[part.entry.domain, part.entry.path] = known["files"][0][0]
+                    found = jpegs if part.jpeg else copies
+                    found[part.entry.domain, part.entry.path] = known["files"][0][0]
+        if list_part.suffix == ".html":
+            folder = os.path.dirname(stem) or "."
+
+            def find(*source):
+                paths = [copies.get(source), jpegs.get(source)]
+                return paths[0] and [p and os.path.relpath(p, folder).replace(os.sep, "/") for p in paths]
+            chat.write(target, item.table, [row for row, _ in self._rows(item.kind)], find,
+                       os.path.basename(stem), {"whatsapp": "#177a5b"}.get(item.kind, "#0b66d0"))
+            return []
         lines = [list(row.values) + [[copies[d, p] for _, d, p in row.files if (d, p) in copies]]
                  for row, _ in self._rows(item.kind)]
         headings = [name for name, _ in item.table.columns] + ["Recovered files"]
         if item.kind == "contacts":
             headings, lines = headings[:-1], [line[:-1] for line in lines]
-        data_export.write_list(target, headings, lines, self._options.list_format)
+        data_export.write_list(target, headings, lines, list_part.suffix[1:])
         return []
 
     def _move(self, main, replace):

@@ -18,7 +18,7 @@ from . import server, version
 from .data import export as data_export
 from .data.kinds import BY_KEY, KINDS, Library
 from .data.progress import Progress
-from .data.recover import DEFAULT, KINDS as RECOVERABLE, LAYOUTS, NOTE_FORMATS, VERSIONS, Options, Recovery
+from .data.recover import DEFAULT, KINDS as RECOVERABLE, LAYOUTS, LIST_FORMATS, NOTE_FORMATS, VERSIONS, Options, Recovery
 from .notes import debug, export as notes_export
 from .notes.store import OK, NotesStore
 
@@ -356,8 +356,9 @@ def _parser():
     p.add_argument("--no-live", action="store_true", help="leave out the videos of Live Photos")
     p.add_argument("--jpeg", action="store_true", help="add JPEG copies of HEIC photos (macOS only)")
     p.add_argument("-f", "--format", choices=NOTE_FORMATS, default="html", help="for notes; default: %(default)s")
-    p.add_argument("--list-format", choices=data_export.FORMATS, default="csv",
-                   help="for messages, WhatsApp and contacts; default: %(default)s")
+    p.add_argument("--list-format", choices=LIST_FORMATS, default="html",
+                   help="for messages, WhatsApp and contacts; html is one page with every "
+                        "conversation, and gives contacts as CSV; default: %(default)s")
     p.add_argument("-o", "--output", metavar="FOLDER", default=DEFAULT, help="default: %(default)s")
     p.add_argument("-n", "--dry-run", action="store_true", help="only show what would be recovered")
     return parser

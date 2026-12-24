@@ -154,6 +154,9 @@ def _messages(library, entry, db, table):
     for r in db.rows("chat_handle_join", ["chat_id", "handle_id"]):
         address = handles.get(r["handle_id"], "")
         members[r["chat_id"]].append(names(address) or address)
+    # A person's SMS and iMessage chats share an identifier.
+    identifiers = {r["ROWID"]: text(r["chat_identifier"])
+                   for r in db.rows("chat", ["ROWID", "chat_identifier"])}
     chats = {r["ROWID"]: text(r["display_name"]) or ", ".join(dict.fromkeys(members[r["ROWID"]]))
              or text(r["chat_identifier"])
              for r in db.rows("chat", ["ROWID", "display_name", "chat_identifier"])}
@@ -188,7 +191,8 @@ def _messages(library, entry, db, table):
         table.rows.append(Row((
             apple_date(r["date"]), "Me" if r["is_from_me"] else names(address) or address, address,
             chats.get(chat_of.get(r["ROWID"]), ""), body, ", ".join(f[0] for f in files), kind,
-            text(r["service"]), apple_date(r["date_read"]), deleted.get(r["ROWID"])), files))
+            text(r["service"]), apple_date(r["date_read"]), deleted.get(r["ROWID"])), files,
+            identifiers.get(chat_of.get(r["ROWID"]), ""), bool(r["is_from_me"])))
 
 
 def _whatsapp_messages(library, entry, db, table):
@@ -213,7 +217,8 @@ def _whatsapp_messages(library, entry, db, table):
         table.rows.append(Row((
             apple_date(r["ZMESSAGEDATE"]), "Me" if r["ZISFROMME"] else sender,
             text(chat.get("ZPARTNERNAME")) or text(chat.get("ZCONTACTJID")),
-            text(r["ZTEXT"]) or text(item.get("ZTITLE")), ", ".join(f[0] for f in files)), files))
+            text(r["ZTEXT"]) or text(item.get("ZTITLE")), ", ".join(f[0] for f in files)), files,
+            text(chat.get("ZCONTACTJID")), bool(r["ZISFROMME"])))
 
 
 # Calls and voicemail
