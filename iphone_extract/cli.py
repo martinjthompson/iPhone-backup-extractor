@@ -17,6 +17,7 @@ from . import backup as backups
 from . import server, version
 from .data import export as data_export
 from .data.kinds import BY_KEY, KINDS, Library
+from .data.recover import DEFAULT, KINDS as RECOVERABLE, LAYOUTS, NOTE_FORMATS, VERSIONS, Options, Recovery
 from .notes import debug, export as notes_export
 from .notes.store import OK, NotesStore
 
@@ -33,8 +34,8 @@ def _printable(text):
 
 
 def _choose(path):
-    """The backup at `path`, or the only one found there or in the standard folder."""
-    root = path or backups.DEFAULT_ROOT
+    """The backup at `path`, or the only one found there or in the default folder."""
+    root = backups.enter(path) if path else backups.default_root()
     found = backups.find_backups(root)
     if not found:
         raise backups.BackupError("No backups in %s" % root)
@@ -94,7 +95,7 @@ def _select(args, store):
 
 
 def _backups(args):
-    found = backups.find_backups(args.root or backups.DEFAULT_ROOT)
+    found = backups.find_backups(backups.enter(args.root) if args.root else backups.default_root())
     if args.json:
         print(json.dumps(found, indent=2))
         return 0
@@ -129,7 +130,7 @@ def _list(args, backup, store):
 
 
 @contextlib.contextmanager
-def _progress():
+def _progress(action="Exporting"):
     """A function that shows progress on one line of a terminal, at most ten times a second."""
     show, last = sys.stderr.isatty(), 0
 
@@ -137,7 +138,7 @@ def _progress():
         nonlocal last
         if show and (done == total or time.monotonic() - last > 0.1):
             last = time.monotonic()
-            print("\rExporting %d of %d" % (done, total), end="", file=sys.stderr, flush=True)
+            print("\r%s %d of %d" % (action, done, total), end="", file=sys.stderr, flush=True)
 
     try:
         yield progress
@@ -237,6 +238,33 @@ def _dump(args, backup):
     return EXIT_INCOMPLETE if result["incomplete"] else 0
 
 
+def _recover(args, backup, store):
+    recovery = Recovery(backup, store, Library(backup), args.output, Options(
+        args.layout, args.since, args.until, args.versions, not args.no_live, args.jpeg,
+        args.format, args.list_format))
+    kinds = args.kind or list(RECOVERABLE)
+    if args.dry_run:
+        plan = recovery.plan(kinds)
+        for kind, n in plan["kinds"].items():
+            print("%-12s %7d to recover (%.1f MB), %d already recovered, %d not in the backup or unreadable"
+                  % (kind, n["new"], n["bytes"] / 1e6, n["done"], n["unavailable"]))
+        print("Free space: %.1f GB" % (plan["free"] / 1e9))
+        return 0
+    with _progress("Recovering") as progress:
+        result = recovery.run(kinds, progress)
+    for kind, n in result["counts"].items():
+        print("%s: %d recovered, %d already recovered" % (RECOVERABLE[kind], n["recovered"], n["unchanged"]),
+              file=sys.stderr)
+    for heading, items in (("Failed", result["failed"]), ("Problem", result["problems"])):
+        for label, problem in items:
+            print(_printable("%s: %s: %s" % (heading, label, problem)), file=sys.stderr)
+    if result["unavailable"]:
+        print("%d items are not in the backup or cannot be read; see Recovery report.txt"
+              % len(result["unavailable"]), file=sys.stderr)
+    print(result["folder"])
+    return EXIT_INCOMPLETE if result["failed"] or result["problems"] or result["unavailable"] else 0
+
+
 def _parser():
     parser = argparse.ArgumentParser(prog="notes-extractor", description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -246,12 +274,12 @@ def _parser():
     commands = parser.add_subparsers(dest="command", metavar="COMMAND")
 
     p = commands.add_parser("backups", help="list backups")
-    p.add_argument("root", nargs="?", help="folder to look in (default: the standard macOS folder)")
+    p.add_argument("root", nargs="?", help="folder to look in (default: ./BACKUP or the standard macOS folder)")
     p.add_argument("--json", action="store_true", help="print JSON")
 
     opened = argparse.ArgumentParser(add_help=False)
     opened.add_argument("backup", nargs="?",
-                        help="backup folder (default: the only backup in the standard macOS folder)")
+                        help="backup folder (default: the only backup in ./BACKUP or the standard macOS folder)")
     opened.add_argument("--password-stdin", action="store_true",
                         help="read the backup password from standard input instead of prompting")
     source = argparse.ArgumentParser(add_help=False, parents=[opened])
@@ -291,6 +319,26 @@ def _parser():
     p.add_argument("--path", help="with --domain: only this file or folder")
     p.add_argument("-o", "--output", metavar="FOLDER", default="~/iPhone Notes",
                    help="where to create the export folder (default: %(default)s)")
+
+    p = commands.add_parser("recover", parents=[opened],
+                            help="recover photos, notes, messages and so on to one folder",
+                            description="Skips what is already in the folder and unchanged. Exit status: "
+                                        "0 complete, 3 some items not recovered, 1 error.")
+    p.add_argument("--kind", action="append", choices=list(RECOVERABLE), metavar="KIND",
+                   help="only this kind: %s; repeatable (default: all)" % ", ".join(RECOVERABLE))
+    p.add_argument("--from", dest="since", metavar="DATE", default="", help="only from this day, as YYYY-MM-DD")
+    p.add_argument("--to", dest="until", metavar="DATE", default="", help="only up to and including this day")
+    p.add_argument("--layout", choices=LAYOUTS, default="together",
+                   help="all files together, or folders by type or by year and month; default: %(default)s")
+    p.add_argument("--versions", choices=VERSIONS, default="both",
+                   help="of edited photos and videos; default: %(default)s")
+    p.add_argument("--no-live", action="store_true", help="leave out the videos of Live Photos")
+    p.add_argument("--jpeg", action="store_true", help="add JPEG copies of HEIC photos (macOS only)")
+    p.add_argument("-f", "--format", choices=NOTE_FORMATS, default="html", help="for notes; default: %(default)s")
+    p.add_argument("--list-format", choices=data_export.FORMATS, default="csv",
+                   help="for messages, WhatsApp and contacts; default: %(default)s")
+    p.add_argument("-o", "--output", metavar="FOLDER", default=DEFAULT, help="default: %(default)s")
+    p.add_argument("-n", "--dry-run", action="store_true", help="only show what would be recovered")
     return parser
 
 
@@ -303,6 +351,8 @@ def _run(args):
         return _with_notes(args, _export)
     if args.command == "debug":
         return _with_notes(args, _debug)
+    if args.command == "recover":
+        return _with_notes(args, _recover)
     if args.command == "data":
         return _with_backup(args, _data)
     if args.command == "dump":

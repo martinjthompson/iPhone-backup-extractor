@@ -400,14 +400,17 @@ def other_files():
     return files
 
 
-def build(folder, files, password=None):
-    """Write `files` as an iOS 10+ style backup, encrypted if a password is given."""
+def build(folder, files, password=None, modified=None, device="UDID-1"):
+    """Write `files` as an iOS 10+ style backup, encrypted if a password is given.
+
+    `modified` maps (domain, path) to a modification time in Unix seconds.
+    """
     os.makedirs(folder)
 
     def digest(label):
         return hashlib.sha256(label.encode()).digest()
 
-    manifest = {"IsEncrypted": password is not None, "Version": "10.0", "Lockdown": {}}
+    manifest = {"IsEncrypted": password is not None, "Version": "10.0", "Lockdown": {"UniqueDeviceID": device}}
     if password is not None:
         def tlv(tag, value):
             value = struct.pack(">L", value) if isinstance(value, int) else value
@@ -432,7 +435,7 @@ def build(folder, files, password=None):
     db.execute("CREATE TABLE Files (fileID TEXT PRIMARY KEY, domain TEXT, relativePath TEXT, flags INTEGER, file BLOB)")
     for (domain, path), content in files.items():
         file_id = hashlib.sha1((domain + "-" + path).encode("utf-8")).hexdigest()
-        root = {"Size": len(content), "ProtectionClass": CLASS, "RelativePath": path}
+        root = {"LastModified": (modified or {}).get((domain, path), 1750000000), "Size": len(content), "ProtectionClass": CLASS, "RelativePath": path}
         objects = ["$null", root]
         if password is not None:
             root["EncryptionKey"] = plistlib.UID(2)

@@ -92,6 +92,29 @@ def folders(root):
         return []
 
 
+def enter(path):
+    """`path`, or the BACKUP folder or link in it if there is one."""
+    for _ in range(3):
+        try:
+            names = os.listdir(path)
+        except OSError:
+            break
+        if is_backup(path):
+            break
+        found = [n for n in sorted(names) if n.casefold() == "backup" and os.path.isdir(os.path.join(path, n))]
+        if not found:
+            break
+        path = os.path.join(path, found[0])
+    return path
+
+
+def default_root():
+    """A BACKUP folder or link in the current folder, or the standard macOS folder."""
+    here = os.getcwd()
+    found = enter(here)
+    return found if found != here else DEFAULT_ROOT
+
+
 def find_backups(root=DEFAULT_ROOT):
     """Backups in `root`, or `root` itself if it is one. Newest first."""
     root = os.path.abspath(os.path.expanduser(root))
@@ -211,6 +234,12 @@ class Backup:
         except Exception:
             self.close()
             raise
+
+    def device_id(self):
+        """Identifies the phone, so that later backups of it are recognised."""
+        lockdown = self.manifest.get("Lockdown") or {}
+        return str(lockdown.get("UniqueDeviceID") or self.info().get("Unique Identifier")
+                   or os.path.basename(self.path)).replace(" ", "-").lower()
 
     def info(self):
         """Contents of Info.plist; empty if it cannot be read."""

@@ -21,6 +21,7 @@ from . import backup as backups
 from .data import export as data_export
 from .data.files import Browser
 from .data.kinds import Library
+from .data.recover import DEFAULT, KINDS, Options, Recovery, can_convert
 from .notes import export as notes_export
 from .notes.store import NotesStore
 
@@ -51,14 +52,18 @@ class App:
     # Each api_* method takes the decoded request and returns a JSON-able value.
 
     def api_backups(self, request):
-        path = os.path.abspath(os.path.expanduser(request.get("path") or backups.DEFAULT_ROOT))
+        """Backups and folders in a folder. Goes into a BACKUP folder unless `exact`."""
+        path = os.path.abspath(os.path.expanduser(request.get("path") or backups.default_root()))
+        if not request.get("exact"):
+            path = backups.enter(path)
         found = backups.find_backups(path)
         shown = {b["path"] for b in found}
         return {"root": path, "backups": found, "parent": os.path.dirname(path),
                 "folders": [f for f in ([os.path.join(path, n) for n in backups.folders(path)]
                                         if path not in shown else []) if f not in shown],
                 "mac": sys.platform == "darwin",
-                "destination": os.path.expanduser("~/iPhone Notes")}
+                "destination": os.path.expanduser("~/iPhone Notes"),
+                "recover_to": os.path.expanduser(DEFAULT)}
 
     def api_open(self, request):
         self.close()
@@ -73,7 +78,8 @@ class App:
                   "pinned": n.pinned, "deleting": n.deleting,
                   "status": n.status, "problem": n.problem} for n in self.store.notes]
         return {"notes": notes, "warnings": self.store.warnings, "kinds": self.library.kinds(),
-                "encrypted": self.backup.encrypted}
+                "encrypted": self.backup.encrypted, "name": backups.describe(self.backup.path)["name"],
+                "recoverable": KINDS, "can_convert": can_convert()}
 
     def _require_store(self):
         if self.store is None:
@@ -97,6 +103,28 @@ class App:
         self.progress = [0, 0]
         result = notes_export.export(self.backup, self.store, request["keys"],
                                      request["destination"], request["format"], progress)
+        self.last_export = result["folder"]
+        return result
+
+    def api_count(self, request):
+        self._require_store()
+        table = self.library.table(request["kind"])
+        return {"count": len(table.rows), "warnings": table.warnings}
+
+    def _recovery(self, request):
+        self._require_store()
+        return Recovery(self.backup, self.store, self.library, request["destination"],
+                        Options(**request["options"]))
+
+    def api_plan(self, request):
+        return self._recovery(request).plan(KINDS)
+
+    def api_recover(self, request):
+        def progress(done, total):
+            self.progress = [done, total]
+
+        self.progress = [0, 0]
+        result = self._recovery(request).run(request["kinds"], progress)
         self.last_export = result["folder"]
         return result
 
@@ -247,7 +275,7 @@ def _handler(app):
                 return None
             method = {"/api/" + n: getattr(app, "api_" + n) for n in
                       ("backups", "open", "preview", "export", "choose", "reveal",
-                       "table", "row", "files", "inspect", "dump")}.get(self.path)
+                       "table", "row", "files", "inspect", "dump", "count", "plan", "recover")}.get(self.path)
             if method is None and self.path != "/api/content":
                 return self._json(404, {"error": "Not found"})
             try:

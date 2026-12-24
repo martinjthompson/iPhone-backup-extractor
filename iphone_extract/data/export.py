@@ -104,6 +104,21 @@ def _csv_value(value):
     return value
 
 
+def write_list(path, headings, lines, file_format):
+    """Write rows of values, where a value can be a list of text, as CSV or JSON."""
+    if file_format == "csv":
+        # The byte order mark tells Excel that the file is UTF-8.
+        with open(path, "w", encoding="utf-8-sig", newline="") as f:
+            writer = csv.writer(f)
+            writer.writerow(headings)
+            writer.writerows([_csv_value("\n".join(v) if isinstance(v, list) else v)
+                              for v in line] for line in lines)
+    else:
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump([{h: _json_value(v) for h, v in zip(headings, line)} for line in lines],
+                      f, indent=1, ensure_ascii=False)
+
+
 def tables(backup, chosen, destination, file_format="csv", with_files=True,
            progress=lambda done, total: None):
     """Export [(Table, row indexes or None for all)]. Returns a summary dict."""
@@ -129,17 +144,7 @@ def tables(backup, chosen, destination, file_format="csv", with_files=True,
                     values.append(_copy_files(out, name + " files", row))
                 lines.append(values)
             path = out.path(["%s.%s" % (name, file_format)])
-            if file_format == "csv":
-                # The byte order mark tells Excel that the file is UTF-8.
-                with open(path, "w", encoding="utf-8-sig", newline="") as f:
-                    writer = csv.writer(f)
-                    writer.writerow(headings)
-                    writer.writerows([_csv_value("\n".join(v) if isinstance(v, list) else v)
-                                      for v in line] for line in lines)
-            else:
-                with open(path, "w", encoding="utf-8") as f:
-                    json.dump([{h: _json_value(v) for h, v in zip(headings, line)} for line in lines],
-                              f, indent=1, ensure_ascii=False)
+            write_list(path, headings, lines, file_format)
             records += len(lines)
             summary.append("%s: %d" % (table.title, len(lines)))
             problems += [[table.title, w] for w in table.warnings]

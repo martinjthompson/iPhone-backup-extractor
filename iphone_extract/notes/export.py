@@ -148,6 +148,17 @@ def _folder(root, folders, names, parts):
     return path
 
 
+def write_note(store, note, folder, stem, renderer, printer=None):
+    """Write one note to an empty folder under a given name. Returns its problems."""
+    class Fixed(_Names):
+        def take(self, where, name, suffixes):
+            return stem if where == folder else super().take(where, name, suffixes)
+    try:
+        return _write(store, note, folder, Fixed(), renderer, printer)
+    except OSError as e:
+        raise BackupError(str(e))
+
+
 def _write(store, note, folder, names, renderer, printer):
     stem = names.take(folder, safe_name(note.title), [renderer.extension, ".html", " files"])
     files_name = stem + " files"

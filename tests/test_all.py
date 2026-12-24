@@ -2,6 +2,7 @@
 
 import base64
 import csv
+import datetime
 import glob
 import hashlib
 import http.client
@@ -22,7 +23,7 @@ sys.path[:0] = [os.path.dirname(HERE), HERE]
 
 import make_backup
 from iphone_extract import backup as backups, crypto, pdf, server
-from iphone_extract.data import export as data_export
+from iphone_extract.data import export as data_export, recover
 from iphone_extract.data.files import Browser
 from iphone_extract.data.kinds import KINDS, Library, attributed_text
 from iphone_extract.notes import body, drawing, export, render
@@ -399,6 +400,235 @@ class EncryptedData(Data):
     password = PASSWORD
 
 
+class Recover(unittest.TestCase):
+    password = None
+    photo = "CameraRollDomain", "Media/DCIM/100APPLE/IMG_0001.PNG"
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.temp = temp.name
+        self.out = os.path.join(temp.name, "out")
+        self.count = 0
+        self.files = {**make_backup.sample_files(), **make_backup.other_files()}
+        self.open()
+
+    def open(self, **changes):
+        """Make a backup of self.files and open it."""
+        self.count += 1
+        self.path = os.path.join(self.temp, "b%d" % self.count)
+        make_backup.build(self.path, self.files, self.password, **changes)
+        self.backup = backups.Backup(self.path, self.password)
+        self.addCleanup(self.backup.close)
+        self.store = NotesStore(self.backup)
+        self.addCleanup(self.store.close)
+
+    def recovery(self, **options):
+        return recover.Recovery(self.backup, self.store, Library(self.backup), self.out,
+                                recover.Options(**options))
+
+    def run_all(self, kinds=tuple(recover.KINDS), **options):
+        result = self.recovery(**options).run(kinds)
+        self.assertEqual(result["failed"], [])
+        self.assertFalse(os.path.exists(os.path.join(self.out, ".iphone-recovering")))
+        return sum(c["recovered"] for c in result["counts"].values())
+
+    def names(self):
+        return sorted(os.path.relpath(p, self.out).replace(os.sep, "/")
+                      for p in glob.glob(os.path.join(self.out, "**"), recursive=True) if os.path.isfile(p))
+
+    def read(self, name):
+        with open(os.path.join(self.out, name), "rb") as f:
+            return f.read()
+
+    def test_second_run_does_nothing(self):
+        plan = self.recovery().plan(recover.KINDS)
+        self.assertFalse(os.path.exists(self.out))
+        self.assertEqual(sum(k["new"] for k in plan["kinds"].values()), 16)
+        self.assertEqual(self.run_all(), 16)
+        names = self.names()
+        for name in ("IMG_0001.PNG", "IMG_0001.MOV", "IMG_0001 edited.png", "Tune.m4a", "Attachments.html",
+                     "Attachments files/Report.pdf", "Messages.csv", "Messages files/pic.png",
+                     "WhatsApp.csv", "Contacts.csv", "Recovery report.txt"):
+            self.assertIn(name, names)
+        self.assertEqual(self.read("IMG_0001.PNG"), make_backup.PNG)
+        self.assertIn(b"Messages files/pic.png", self.read("Messages.csv"))
+        self.assertEqual(os.stat(os.path.join(self.out, "IMG_0001.PNG")).st_mtime, 780000000 + 978307200)
+        before = snapshot(self.out)
+        self.open()             # a later backup without changes
+        reads = []
+        extract = self.backup.extract
+
+        def watched(entry, target):
+            if "sqlite" not in entry.path and ".db" not in entry.path:
+                reads.append(entry.path)
+            extract(entry, target)
+        self.backup.extract = watched
+        items = self.recovery()
+        self.assertEqual(sum(k["new"] for k in items.plan(("photos", "videos", "voice-memos"))["kinds"].values()), 0)
+        self.assertEqual(reads, [])
+        del self.backup.extract
+        self.assertEqual(self.run_all(), 0)
+        after = snapshot(self.out)
+        changed = {os.path.basename(p) for p in before if before[p] != after[p] and os.path.isfile(p)}
+        self.assertLessEqual(changed, {".iphone-recovered.json", "Recovery report.txt"})
+        self.assertEqual(self.names(), names)
+
+    def test_changed_and_missing(self):
+        self.run_all()
+        os.remove(os.path.join(self.out, "Tune.m4a"))
+        self.assertEqual(self.run_all(), 1)
+        self.assertIn("Tune.m4a", self.names())
+        # Only the time changed: nothing new is kept.
+        self.open(modified={self.photo: 1760000000})
+        self.run_all(["photos"])
+        self.assertNotIn("IMG_0001 (2).PNG", self.names())
+        self.assertEqual(self.run_all(["photos"]), 0)
+        # A different photo under the same name goes beside the first.
+        self.files[self.photo] = make_backup.PNG + b"new"
+        self.open()
+        self.assertEqual(self.run_all(["photos"]), 1)
+        self.assertEqual(self.read("IMG_0001.PNG"), make_backup.PNG)
+        self.assertEqual(self.read("IMG_0001 (2).PNG"), make_backup.PNG + b"new")
+        self.assertEqual(self.run_all(["photos"]), 0)
+
+    def test_changed_note_and_list_are_replaced_unless_altered(self):
+        self.run_all()
+        note = next(n for n in self.store.notes if n.title == "Attachments")
+        page, before = "Attachments.html", self.names()
+        note.modified += datetime.timedelta(days=1)
+        self.assertEqual(self.run_all(["notes"]), 1)
+        self.assertEqual(self.names(), before)
+        with open(os.path.join(self.out, page), "ab") as f:
+            f.write(b"mine")
+        note.modified += datetime.timedelta(days=1)
+        self.assertEqual(self.run_all(["notes"]), 1)
+        self.assertTrue(self.read(page).endswith(b"mine"))
+        self.assertIn("Attachments (2) files/Report.pdf", self.names())
+        self.assertEqual(self.run_all(["notes"]), 0)
+        self.open(modified={("HomeDomain", "Library/SMS/sms.db"): 1760000000})
+        self.assertEqual(self.run_all(["messages"]), 1)
+        self.assertNotIn("Messages (2).csv", self.names())
+
+    def test_lost_record(self):
+        self.run_all(["photos", "voice-memos", "notes"])
+        names = self.names()
+        os.remove(os.path.join(self.out, ".iphone-recovered.json"))
+        self.assertEqual(self.run_all(["photos", "voice-memos"]), 0)
+        for damaged in ("", "[]", '{"items": {"x": 1}}',
+                        '{"items": {"x y": {"stem": "../a", "parts": {"": {"state": 1, "files": [["../a", 1, 1]], "problems": []}}}}}'):
+            with open(os.path.join(self.out, ".iphone-recovered.json"), "w") as f:
+                f.write(damaged)
+            self.assertEqual(self.run_all(["photos", "voice-memos"]), 0)
+        self.assertEqual(self.names(), names)
+
+    def test_resumes_after_interruption(self):
+        extract, calls = self.backup.extract, []
+
+        def failing(entry, target):
+            if ".db" in entry.path or ".sqlite" in entry.path:
+                return extract(entry, target)
+            calls.append(entry)
+            if len(calls) == 3:
+                raise OSError(28, "No space left on device")
+            extract(entry, target)
+        self.backup.extract = failing
+        with self.assertRaisesRegex(backups.BackupError, "Run it again"):
+            self.recovery().run(["photos", "voice-memos"])
+        self.backup.extract = extract
+        self.assertEqual(self.names(), ["IMG_0001.MOV", "IMG_0001.PNG"])
+        self.assertEqual(self.run_all(["photos", "voice-memos"]), 2)
+
+    def test_options(self):
+        self.run_all(["photos"], versions="original", live=False)
+        self.assertEqual([n for n in self.names() if "IMG" in n], ["IMG_0001.PNG"])
+        self.run_all(["photos"], versions="edited", live=False)     # adds, and deletes nothing
+        self.assertEqual([n for n in self.names() if "IMG" in n], ["IMG_0001 edited.png", "IMG_0001.PNG"])
+        self.assertEqual(self.run_all(["photos", "contacts"], since="2025-09-21"), 1)
+        self.out += "2"
+        self.run_all(["photos", "notes", "messages"], layout="type")
+        self.assertIn("Photos/IMG_0001.PNG", self.names())
+        self.assertIn("Notes/Attachments files/Report.pdf", self.names())
+        self.assertIn("Messages/Messages files/pic.png", self.names())
+        self.out += "3"
+        self.run_all(["photos", "notes"], layout="month", note_format="markdown")
+        self.assertIn("2025/2025-09/IMG_0001 edited.png", self.names())
+        self.assertIn("2023/2023-07/Attachments.md", self.names())
+        self.assertIn("Undated/Orphan body.md", self.names())
+        self.assertEqual(self.run_all(["photos"], layout="together"), 0)    # stays where it is
+        self.out += "4"
+        self.assertEqual(self.run_all(["messages"], since="2025-01-01", until="2025-01-02"), 0)
+        self.run_all(["messages"], since="2025-09-01", list_format="json")
+        self.assertEqual(len(json.loads(self.read("Messages from 2025-09-01.json"))), 5)
+        for bad in ({"since": "1 May"}, {"since": "2025-02-01", "until": "2025-01-01"}, {"layout": "x"}):
+            with self.assertRaises(backups.BackupError):
+                recover.Options(**bad)
+
+    def test_jpeg_copies(self):
+        heic = "Media/DCIM/100APPLE/IMG_0009.HEIC"
+        self.files["CameraRollDomain", heic] = b"\0\0\0\x18ftypheic picture"
+
+        def convert(source, target):
+            with open(target, "wb") as f:
+                f.write(b"jpeg")
+            return True
+        for owner, name, fake in ((recover, "can_convert", lambda: True), (pdf, "to_jpeg", convert)):
+            self.addCleanup(setattr, owner, name, getattr(owner, name))
+            setattr(owner, name, fake)
+        self.open()
+        self.run_all(["photos"], jpeg=True)
+        self.assertEqual(self.read("IMG_0009.HEIC.jpg"), b"jpeg")
+        self.assertIn("IMG_0009.HEIC", self.names())
+        self.assertEqual(self.run_all(["photos"], jpeg=True), 0)
+
+    def test_another_phone_and_size_check(self):
+        self.run_all(["photos"])
+        self.files[self.photo] = make_backup.PNG + b"other phone"
+        self.open(device="UDID-2")
+        self.assertEqual(self.run_all(["photos"]), 1)
+        self.assertEqual(self.read("IMG_0001.PNG"), make_backup.PNG)
+        self.assertEqual(self.read("IMG_0001 (2).PNG"), make_backup.PNG + b"other phone")
+        file_id = self.backup.find(*self.photo).file_id
+        if not self.password:
+            with open(os.path.join(self.path, file_id[:2], file_id), "wb") as f:
+                f.write(b"short")
+            self.out += "2"
+            result = self.recovery().run(["photos"])
+            self.assertIn("is 5 bytes, but the backup's index says", result["problems"][0][1])
+
+    def test_inside_backup_is_refused(self):
+        self.out = os.path.join(self.path, "x")
+        with self.assertRaises(backups.BackupError):
+            self.recovery()
+
+
+class RecoverEncrypted(Recover):
+    password = PASSWORD
+
+
+class BackupFolder(unittest.TestCase):
+    def test_goes_into_backup(self):
+        self.addCleanup(os.chdir, os.getcwd())
+        with tempfile.TemporaryDirectory() as temp:
+            temp = os.path.realpath(temp)
+            device = os.path.join(temp, "elsewhere", "device")
+            make_backup.build(device, {})
+            home = os.path.join(temp, "home")
+            os.mkdir(home)
+            self.assertEqual(backups.enter(home), home)
+            for target in (device, os.path.dirname(device)):
+                link = os.path.join(home, "BACKUP")
+                os.symlink(target, link)
+                self.assertEqual(backups.enter(home), link)
+                self.assertEqual(len(backups.find_backups(link)), 1)
+                os.chdir(home)
+                self.assertEqual(os.path.realpath(backups.default_root()), target)
+                os.chdir(temp)
+                os.remove(link)
+            self.assertEqual(backups.enter(device), device)
+            self.assertEqual(backups.default_root(), backups.DEFAULT_ROOT)
+
+
 class NoOtherData(unittest.TestCase):
     def test_absent_and_damaged(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -516,9 +746,15 @@ class Server(WithBackup):
             done = call("dump", {"what": "list", "kind": "messages", "search": "hello", "format": "csv",
                                  "destination": out})[1]
             self.assertEqual(done["exported"], 1)
-        listed = call("backups", {"path": os.path.dirname(self.root)})[1]
+        listed = call("backups", {"path": os.path.dirname(self.root), "exact": True})[1]
         self.assertEqual((listed["backups"], listed["folders"]), ([], [self.root]))
         self.assertTrue(all(k["present"] for k in opened["kinds"]))
+        with tempfile.TemporaryDirectory() as out:
+            wanted = {"destination": os.path.join(out, "r"), "options": {"layout": "type"}}
+            self.assertEqual(call("plan", wanted)[1]["kinds"]["photos"]["new"], 1)
+            done = call("recover", dict(wanted, kinds=["photos"]))[1]
+            self.assertEqual(done["counts"], {"photos": {"recovered": 1, "unchanged": 0}})
+        self.assertEqual(call("count", {"kind": "messages"})[1]["count"], 5)
         table = call("table", {"kind": "messages", "sort": 0, "down": True})[1]
         self.assertEqual((table["total"], table["rows"][0][5]), (5, "Deleted one"))
         row = call("row", {"kind": "messages", "row": 2})[1]
@@ -579,6 +815,17 @@ class CommandLine(WithBackup):
             args = ["dump", self.path, "--password-stdin", "-o", temp, "--kind", "files"]
             self.assertEqual(self.run_cli(*args, "--domain", "CameraRollDomain", "--path", "Media/DCIM/")[0], 0)
             self.assertEqual(self.run_cli(*args, "--path", "Media")[0], 1)
+
+    def test_recover(self):
+        with tempfile.TemporaryDirectory() as temp:
+            out = os.path.join(temp, "out")
+            args = ["recover", self.path, "--password-stdin", "-o", out]
+            status, shown, _ = self.run_cli(*args, "--dry-run")
+            self.assertEqual((status, os.path.exists(out)), (0, False))
+            self.assertRegex(shown, r"notes +9 to recover")
+            self.assertEqual(self.run_cli(*args, "--kind", "photos", "--kind", "contacts")[0], 0)
+            self.assertEqual(self.run_cli(*args)[0], 3)
+            self.assertIn("Photos: 0 recovered, 1 already recovered", self.run_cli(*args)[2])
 
     def test_debug(self):
         with tempfile.TemporaryDirectory() as temp:

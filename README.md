@@ -21,16 +21,23 @@ Linux. Managed with [uv](https://docs.astral.sh/uv/); no third-party dependencie
    Mac, double-clicking `Notes Extractor.command` does the same; macOS may ask
    you to approve it first.
 3. Pick the backup, or browse to its folder. Unlock it if encrypted.
-4. Choose a kind of data on the left, or "All files". Export from the bar below.
+4. Press Recover to copy everything to one folder, or choose a kind of data on the
+   left, or "All files", to look through it and export parts.
+
+A folder or link named `BACKUP` in the current folder is opened straight away:
+
+    ln -s ~/Library/Application\ Support/MobileSync/Backup BACKUP
 
 ### Command line
 
+    uv run notes-extractor recover BACKUP --dry-run
+    uv run notes-extractor recover BACKUP
     uv run notes-extractor backups
     uv run notes-extractor list BACKUP
     uv run notes-extractor export BACKUP -f markdown -o ~/Desktop
 
-`BACKUP` is a backup's folder. Leave it out if the standard macOS folder holds
-only one. `list` and `export` can be narrowed with `--folder TEXT`,
+`BACKUP` is a backup's folder. Leave it out if `./BACKUP`, or else the standard macOS
+folder, holds only one. `list` and `export` can be narrowed with `--folder TEXT`,
 `--search TEXT` (titles) and `--note ID`. Formats: `html`, `pdf`, `markdown`,
 `enex`. `backups` and `list` accept `--json`. Add `--help` for the rest.
 
@@ -71,6 +78,31 @@ refused, either:
 
 Enter the folder that holds the backup. Encrypted backups
 need OpenSSL's `libcrypto` 1.1 or later.
+
+## Recover
+
+Copies photos, videos, notes, voice memos, messages, WhatsApp and contacts, or any of
+them, to one folder (default `~/iPhone Recovered`). The page first shows how many items
+and how much space each kind needs, what will be skipped, and the free space.
+
+- **Repeat runs** skip a file if its size and time in the backup's index are unchanged and
+  the recovered file still has the size and time it was given. An interrupted run
+  continues when started again. The record is `.iphone-recovered.json` in the folder.
+- **Changes:** a changed note, or list of messages or contacts, replaces the recovered one,
+  so messages that are no longer in the backup leave the list. Changed photos, videos and
+  recordings, and anything you have altered, are kept and the new copy is numbered.
+- **Dates:** files get the date the photo or recording was made, or the note was modified.
+- **Size check:** each copied file is compared with the size in the backup's index.
+  Differences are reported. This does not check the content.
+- **Period:** `--from` and `--to`, inclusive. Items without a date are left out, except contacts.
+- **Layout:** `--layout together`, `type` or `month`. Attachments of notes and messages are in
+  folders beside them. Items already recovered stay where they are.
+- **Edits and Live Photos:** `--versions both`, `original` or `edited`; `--no-live`. A photo,
+  its edited version and its video share a name.
+- **JPEG copies** of HEIC photos: `--jpeg`, macOS only. The original is kept too.
+
+Hidden and recently deleted photos are included. `Recovery report.txt` lists what could not
+be recovered, such as photos kept only in iCloud and locked notes.
 
 ## Output
 
@@ -169,7 +201,7 @@ system's AES library. The second makes a sample backup to try.
 
 - `iphone_extract/backup.py`: finds, unlocks and reads backups. Knows nothing about Notes.
 - `iphone_extract/data/`: other data. `kinds.py` reads each kind, `files.py` browses
-  files, `export.py` writes CSV, JSON and files, `table.py` holds a list.
+  files, `export.py` writes CSV, JSON and files, `recover.py` recovers to one folder, `table.py` holds a list.
 - `iphone_extract/database.py`: reads tables whose columns vary.
 - `iphone_extract/crypto.py`: AES through CommonCrypto (macOS) or libcrypto.
 - `iphone_extract/notes/`: database (`store.py`), note format (`body.py`), output
@@ -223,5 +255,5 @@ Inferred, not confirmed by a source:
 - A real iPhone backup, encrypted or not.
 - Drawings redrawn from a real Notes database.
 - Importing the ENEX files into Notes.
-- macOS: PDF export, HEIC conversion, CommonCrypto, folder permissions, the folder dialog and the `.command` file.
+- macOS: PDF export, HEIC conversion (including whether JPEG copies keep photo details), CommonCrypto, folder permissions, the folder dialog and the `.command` file.
 - Backups made on Linux with `idevicebackup2`.

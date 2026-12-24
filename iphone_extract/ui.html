@@ -32,6 +32,16 @@ nav p { margin: .8em .7em .2em; font-size: .9em; }
 #list, #dataList { overflow: auto; border-right: 1px solid var(--line); }
 #dataList th { white-space: nowrap; }
 #dataList td div { width: max-content; max-width: 24em; overflow-wrap: anywhere; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 4; overflow: hidden; white-space: pre-line; }
+#recover { padding: 1em 1.2em; overflow: auto; height: 100%; }
+#recover h2 { font-size: 1.15em; margin: 0 0 .2em; }
+#recover table { width: auto; margin: .8em 0; }
+#recover th { cursor: default; position: static; }
+#recover td.number, #recover th.number { text-align: right; }
+#recover tbody tr { cursor: default; }
+#recover fieldset { border: 1px solid var(--line); border-radius: .4em; margin: .8em 0; max-width: 52em; display: grid; grid-template-columns: repeat(auto-fit, minmax(22em, 1fr)); gap: .5em 1.5em; }
+#recover fieldset label { display: flex; align-items: center; gap: .5em; }
+#recoverTo { width: 26em; }
+#recoverNow { font-weight: 600; }
 #crumbs { padding: .5em .6em; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }
 #crumbs .folder { display: inline; }
 #more { margin: .8em; }
@@ -77,6 +87,25 @@ iframe { width: 100%; height: 100%; border: 0; background: #fff; }
       <p class="dim">Used on this computer only; not saved.</p>
     </form>
   </section>
+  <section id="recover" hidden>
+    <h2 id="phone"></h2>
+    <p class="dim">Choose what to recover. Anything already in the folder and unchanged is skipped.</p>
+    <table><thead><tr><th><input id="everyKind" type="checkbox" checked aria-label="Select all kinds"></th><th>Kind</th>
+      <th class="number">To recover</th><th class="number">Size</th><th class="number">Already recovered</th>
+      <th class="number">Not in backup or unreadable</th></tr></thead><tbody id="plan"></tbody></table>
+    <p><label>Recover to <input id="recoverTo"></label> <button id="pickRecover" hidden>Choose…</button></p>
+    <p><button id="recoverNow" disabled>Recover</button> <span id="planned" class="dim"></span></p>
+    <fieldset><legend>Options</legend>
+      <label>From <input id="since" type="date"></label>
+      <label>To <input id="until" type="date"></label>
+      <label>Folder layout <select id="layout"><option value="together">All together</option><option value="type">By type</option><option value="month">By year and month</option></select></label>
+      <label>Edited photos and videos <select id="versions"><option value="both">Original and edited</option><option value="original">Original only</option><option value="edited">Edited only</option></select></label>
+      <label><input id="live" type="checkbox" checked> Include the videos of Live Photos</label>
+      <label id="jpegLabel"><input id="jpeg" type="checkbox"> Add JPEG copies of HEIC photos</label>
+      <label>Notes as <select id="noteFormat"><option value="html">HTML</option><option value="pdf">PDF</option><option value="markdown">Markdown</option></select></label>
+      <label>Messages and contacts as <select id="listFormat"><option value="csv">CSV</option><option value="json">JSON</option></select></label>
+    </fieldset>
+  </section>
   <section id="browse" hidden>
     <div id="list"><table>
       <thead><tr><th><input id="all" type="checkbox" aria-label="Select all shown"></th>
@@ -108,6 +137,7 @@ const token = location.hash.slice(1) || sessionStorage.token || "";
 sessionStorage.token = token;
 history.replaceState(null, "", "/");
 const PREVIEW_LIMIT = 100e6;
+let recoverable = {}, plan = null, planTurn = 0, counting = null;
 let kind = "notes", view = null, turn = 0, detailTurn = 0, shownUrl = null, encrypted = false;
 let notes = [], selected = new Set(), current = null, opening = null, sort = "modified", down = true;
 
@@ -145,18 +175,19 @@ function link(text, action) {
 }
 
 let looks = 0;
-async function look(path) {
+async function look(path, exact) {
   const mine = ++looks;
   $("backups").replaceChildren(); $("folders").replaceChildren(); $("unlock").hidden = true;
   try {
-    const data = await api("backups", {path});
+    const data = await api("backups", {path, exact});
     if (mine !== looks) return;
     $("path").value = data.root;
-    $("pick").hidden = $("pickDest").hidden = !data.mac;
+    $("pick").hidden = $("pickDest").hidden = $("pickRecover").hidden = !data.mac;
+    if (!$("recoverTo").value) $("recoverTo").value = data.recover_to;
     if (!$("dest").value) $("dest").value = data.destination;
     say(data.backups.length ? "" : "No backups directly in " + data.root);
     if (data.parent !== data.root || data.folders.length) $("folders").append(el("p", "Other folders", "dim"));
-    if (data.parent !== data.root) $("folders").append(link("↑ " + data.parent, () => look(data.parent)));
+    if (data.parent !== data.root) $("folders").append(link("↑ " + data.parent, () => look(data.parent, true)));
     for (const f of data.folders) $("folders").append(link(f.slice(f.lastIndexOf("/") + 1), () => look(f)));
     for (const b of data.backups) {
       const button = el("button", undefined, "backup"), text = el("span");
@@ -173,6 +204,8 @@ async function look(path) {
       };
       $("backups").append(button);
     }
+    // Go straight into the only backup.
+    if (!exact && data.backups.length === 1 && !data.backups[0].problem) $("backups").firstChild.click();
   } catch (e) {
     if (mine !== looks) return;
     if (e.type === "AccessDenied")
@@ -180,8 +213,9 @@ async function look(path) {
     if (!$("path").value) {
       // Page defaults still apply when the standard folder is missing or protected.
       $("path").value = path || "";
-      $("pick").hidden = $("pickDest").hidden = !navigator.platform.startsWith("Mac");
+      $("pick").hidden = $("pickDest").hidden = $("pickRecover").hidden = !navigator.platform.startsWith("Mac");
       if (!$("dest").value) $("dest").value = "~/iPhone Notes";
+      if (!$("recoverTo").value) $("recoverTo").value = "~/iPhone Recovered";
     }
     $("folders").append(link("Browse from your home folder", () => look("~")));
     if (path === undefined && e.type === "BackupError") say("There is no standard backup folder on this computer. Browse to, or enter, the folder that holds the backup.");
@@ -198,11 +232,91 @@ async function open(backup, password) {
   $("preview").srcdoc = ""; current = null;
   encrypted = data.encrypted;
   drawKinds(data.kinds);
-  show(true); chooseKind("notes"); draw();
+  recoverable = data.recoverable;
+  $("phone").textContent = data.name;
+  $("jpegLabel").hidden = !data.can_convert;
+  $("plan").replaceChildren(...Object.entries(recoverable).map(([key, title]) => {
+    const row = el("tr"), cell = el("td"), box = el("input");
+    row.dataset.kind = key;
+    box.type = "checkbox"; box.checked = true; box.setAttribute("aria-label", title);
+    box.onchange = summarise;
+    cell.append(box);
+    row.append(cell, el("td", title), ...[1, 2, 3, 4].map(() => el("td", "", "number")));
+    return row;
+  }));
+  show(true); chooseKind("recover");
+  await preview();
+  countKinds(data.kinds.filter(k => k.present).map(k => k.key));
+}
+// Recovery
+
+function chosenKinds() {
+  return [...$("plan").children].filter(r => r.querySelector("input").checked).map(r => r.dataset.kind);
+}
+function recovery() {
+  return {destination: $("recoverTo").value, options: {layout: $("layout").value, since: $("since").value,
+    until: $("until").value, versions: $("versions").value, live: $("live").checked, jpeg: $("jpeg").checked,
+    note_format: $("noteFormat").value, list_format: $("listFormat").value}};
+}
+async function preview() {
+  const mine = ++planTurn;
+  plan = null;
+  $("recoverNow").disabled = true;
+  $("planned").textContent = "Checking…"; $("planned").className = "dim";
+  try {
+    const found = await api("plan", recovery());
+    if (mine !== planTurn) return;
+    plan = found;
+    for (const row of $("plan").children) {
+      const p = plan.kinds[row.dataset.kind], cells = row.children;
+      cells[1].textContent = recoverable[row.dataset.kind] + (p.entries === null ? "" : " (" + plural(p.entries, "entry", "entries") + ")");
+      cells[2].textContent = p.new.toLocaleString(); cells[3].textContent = p.bytes ? size(p.bytes) : "";
+      cells[4].textContent = p.done.toLocaleString(); cells[5].textContent = p.unavailable ? p.unavailable.toLocaleString() : "";
+    }
+    summarise();
+  } catch (e) { if (mine === planTurn) { $("planned").textContent = e.message; $("planned").className = "bad"; } }
+}
+function summarise() {
+  const kinds = chosenKinds();
+  $("everyKind").checked = kinds.length === $("plan").children.length;
+  if (!plan) return;
+  const sum = name => kinds.reduce((n, k) => n + plan.kinds[k][name], 0);
+  const fits = sum("bytes") <= plan.free;
+  $("planned").textContent = plural(sum("new"), "item") + " to recover, " + size(sum("bytes")) + "; "
+    + sum("done").toLocaleString() + " will be skipped; " + size(plan.free) + " free" + (fits ? "" : ", which is not enough");
+  $("planned").className = fits ? "dim" : "bad";
+  $("recoverNow").disabled = !kinds.length || !fits;
+}
+$("everyKind").onchange = () => {
+  for (const r of $("plan").children) r.querySelector("input").checked = $("everyKind").checked;
+  summarise();
+};
+for (const id of ["since", "until", "layout", "versions", "live", "jpeg", "noteFormat", "listFormat", "recoverTo"])
+  $(id).onchange = preview;
+$("recoverNow").onclick = async e => {
+  planTurn++;
+  await exporting(e.target, () => api("recover", {kinds: chosenKinds(), ...recovery()}), r => {
+    const total = name => Object.values(r.counts).reduce((n, c) => n + c[name], 0);
+    return plural(total("recovered"), "item") + ", skipped " + total("unchanged").toLocaleString() + " already recovered,";
+  }, "Recover");
+  preview();
+};
+async function countKinds(keys) {
+  // One at a time, so that other requests are answered in between.
+  const mine = counting = {};
+  for (const key of keys) {
+    try {
+      const {count} = await api("count", {kind: key});
+      if (mine !== counting) return;
+      const shown = $("kinds").querySelector('[data-kind="' + key + '"] .dim');
+      if (shown) shown.textContent = count.toLocaleString();
+    } catch { return; }
+  }
 }
 function show(browsing) {
+  if (!browsing) counting = "";
   for (const id of ["kinds", "actions", "back", "search"]) $(id).hidden = !browsing;
-  for (const id of ["browse", "data"]) $(id).hidden = true;
+  for (const id of ["browse", "data", "recover"]) $(id).hidden = true;
   $("start").hidden = browsing;
   clearDetail();
 }
@@ -219,6 +333,7 @@ function drawKinds(kinds) {
     return b;
   };
   $("kinds").replaceChildren();
+  add("recover", "Recover");
   add("notes", "Notes", notes.length);
   for (const k of kinds) if (k.present) add(k.key, k.title);
   add("files", "All files");
@@ -232,9 +347,11 @@ function drawKinds(kinds) {
 function chooseKind(key) {
   kind = key;
   for (const b of $("kinds").querySelectorAll("button")) b.className = b.dataset.kind === key ? "current" : "";
-  const isNotes = key === "notes";
+  const isNotes = key === "notes", isRecover = key === "recover";
+  $("recover").hidden = !isRecover; $("actions").hidden = $("search").hidden = isRecover;
   $("search").value = "";
-  $("browse").hidden = !isNotes; $("data").hidden = isNotes;
+  $("browse").hidden = !isNotes; $("data").hidden = isNotes || isRecover;
+  if (isRecover) { turn++; clearDetail(); return; }
   for (const id of ["formatLabel", "export"]) $(id).hidden = !isNotes;
   for (const id of ["dump", "dumpAll"]) $(id).hidden = isNotes;
   if (isNotes) { $("filesToo").hidden = $("dataFormatLabel").hidden = true; turn++; clearDetail(); draw(); }
@@ -482,6 +599,7 @@ $("look").onclick = () => look($("path").value);
 $("path").onkeydown = e => { if (e.key === "Enter") look($("path").value); };
 async function choose(then) { try { const {path} = await api("choose"); if (path) then(path); } catch (e) { fail(e); } }
 $("pick").onclick = () => choose(look);
+$("pickRecover").onclick = () => choose(p => { $("recoverTo").value = p; preview(); });
 $("pickDest").onclick = () => choose(p => { $("dest").value = p; });
 $("unlock").onsubmit = e => {
   e.preventDefault();
@@ -490,7 +608,7 @@ $("unlock").onsubmit = e => {
     "Unlocking. This can take from several seconds to a minute.",
     () => open(opening, password));
 };
-$("back").onclick = () => { show(false); look($("path").value); };
+$("back").onclick = () => { planTurn++; show(false); look($("path").value, true); };
 let typing;
 $("search").oninput = () => {
   if (kind === "notes") return draw();
@@ -501,15 +619,19 @@ $("all").onchange = () => { for (const n of shown()) $("all").checked ? selected
 for (const th of document.querySelectorAll("[data-sort]")) th.onclick = () => {
   down = sort === th.dataset.sort ? !down : false; sort = th.dataset.sort; draw();
 };
-const exporting = (button, start, describe) => busy(button, "Exporting…", async () => {
+const exporting = (button, start, describe, verb = "Export") => busy(button, verb + "ing…", async () => {
   const timer = setInterval(async () => {
-    try { const {progress: [done, total]} = await api("progress"); if (total) say("Exporting " + done + " of " + total + "…"); } catch {}
+    try { const {progress: [done, total]} = await api("progress"); if (total) say(verb + "ing " + done + " of " + total + "…"); } catch {}
   }, 700);
   try {
     const r = await start();
     clearInterval(timer);
-    const lines = ["Exported " + describe(r) + " to " + r.folder];
-    if (r.skipped.length) lines.push("", "Not exported (" + r.skipped.length + "):", ...r.skipped.map(s => "– " + s.join(": ")));
+    const lines = [verb + "ed " + describe(r) + (verb === "Export" ? " to " : " in ") + r.folder];
+    if (verb === "Recover") {
+      r.skipped = r.failed; r.incomplete = r.problems;
+      if (r.unavailable.length) lines.push(plural(r.unavailable.length, "item") + " not in the backup or unreadable; listed in Recovery report.txt");
+    }
+    if (r.skipped.length) lines.push("", "Not " + verb.toLowerCase() + "ed (" + r.skipped.length + "):", ...r.skipped.map(s => "– " + s.join(": ")));
     if (r.incomplete.length) lines.push("", "Problems (" + r.incomplete.length + "):", ...r.incomplete.map(s => "– " + s.join(": ")));
     say(lines.join("\n"), r.skipped.length + r.incomplete.length > 0);
     const reveal = el("button", "Open folder");
