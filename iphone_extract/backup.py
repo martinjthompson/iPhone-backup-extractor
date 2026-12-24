@@ -238,6 +238,10 @@ class Backup:
         return self._query("domain = ? AND substr(relativePath, 1, ?) = ?",
                            (domain, len(prefix), prefix))
 
+    def find_containing(self, domain, text):
+        """Files whose path contains `text` (case-sensitive)."""
+        return self._query("domain = ? AND instr(relativePath, ?) > 0", (domain, text))
+
     def extract(self, entry, target):
         """Copy a file out of the backup, decrypting it if needed."""
         if not _FILE_ID.match(entry.file_id):

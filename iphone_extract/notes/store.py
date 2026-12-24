@@ -11,7 +11,7 @@ import re
 import sqlite3
 
 from ..backup import BackupError
-from . import body
+from . import body, drawing
 
 GROUP = "AppDomainGroup-group.com.apple.notes"
 MODERN = (GROUP, "NoteStore.sqlite")
@@ -57,7 +57,7 @@ class Attachment:
         self.text = ""
         self.url = ""
         self.table = None
-        self.files = []             # (name, BackupFile, is_image)
+        self.files = []             # (name, BackupFile or bytes, is_image)
         self.problem = ""
 
 
@@ -219,7 +219,7 @@ class NotesStore:
             except body.BodyError as e:
                 return self._problem(str(e))
             return self._gallery(children)
-        return self._files(identifier, uti, row["ZMEDIA"])
+        return self._files(identifier, uti, row["ZMEDIA"], merged)
 
     @staticmethod
     def _problem(message):
@@ -238,7 +238,7 @@ class NotesStore:
             result.problem = "%d of %d scanned pages missing or incomplete" % (missing, len(children))
         return result
 
-    def _files(self, identifier, uti, media_key):
+    def _files(self, identifier, uti, media_key, merged):
         result = Attachment("files")
         media = next(self._modern.rows(
             "ZICCLOUDSYNCINGOBJECT", ["ZIDENTIFIER", "ZFILENAME"], "Z_PK = ?", (media_key,)), None)
@@ -251,14 +251,38 @@ class NotesStore:
                 result.files = self._under("%s/%s" % (place, identifier), None)
                 if result.files:
                     break
-        if not result.files:
-            previews = [f for f in self._under("Previews/%s-" % identifier, None) if f[2]]
-            if previews:
-                result.files = [max(previews, key=self._preview_area)]
-                result.problem = "original file not in the backup; exported a preview (%s)" % uti
-            else:
-                result.problem = "file not in the backup (%s)" % uti
+        if result.files:
+            return result
+        previews = [(e.path.rsplit("/", 1)[1], e, True)
+                    for e in self._backup.find_containing(GROUP, identifier)
+                    if _IMAGE_NAME.search(e.path)]
+        if previews:
+            result.files = [max(previews, key=self._preview_area)]
+            result.problem = "original file not in the backup; exported a preview (%s)" % uti
+        if uti in ("com.apple.drawing", "com.apple.drawing.2") and merged:
+            self._redraw(result, merged, uti)
+        elif not previews:
+            result.problem = "file not in the backup (%s)" % uti
         return result
+
+    @staticmethod
+    def _redraw(result, data, uti):
+        try:
+            result.files.append(("Drawing.svg", drawing.to_svg(data).encode("utf-8"), True))
+            result.problem = ("Notes' own image is not in the backup; redrawn from the strokes, "
+                              "so shading may differ and erased parts may show")
+        except drawing.DrawingError as e:
+            result.files.append(("Drawing data.bin", data, False))
+            result.problem = ("drawing could not be redrawn (%s; %s, %d bytes, starts %s); "
+                              "saved its raw data" % (e, uti, len(data), data[:8].hex()))
+
+    def save(self, source, target):
+        """Write an attachment's file, from the backup or from memory."""
+        if isinstance(source, bytes):
+            with open(target, "wb") as f:
+                f.write(source)
+        else:
+            self._backup.extract(source, target)
 
     @staticmethod
     def _preview_area(item):

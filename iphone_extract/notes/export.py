@@ -76,7 +76,7 @@ def export(backup, store, keys, destination, file_format="html", progress=lambda
 
     folders = {}
     if file_format == "enex":
-        tool = enex.Writer(backup, store)
+        tool = enex.Writer(store)
     else:
         tool = pdf.Printer(browser) if browser else None
 
@@ -84,7 +84,7 @@ def export(backup, store, keys, destination, file_format="html", progress=lambda
         parts = [note.account or "No account"] + (note.folder or ["No folder"])
         if file_format == "enex":
             return tool.add(note, _enex_path(root, folders, names, parts))
-        return _write(backup, store, note, _folder(root, folders, names, parts), names,
+        return _write(store, note, _folder(root, folders, names, parts), names,
                       PAGES[file_format], tool)
 
     try:
@@ -148,7 +148,7 @@ def _folder(root, folders, names, parts):
     return path
 
 
-def _write(backup, store, note, folder, names, renderer, printer):
+def _write(store, note, folder, names, renderer, printer):
     stem = names.take(folder, safe_name(note.title), [renderer.extension, ".html", " files"])
     files_name = stem + " files"
     files_dir = os.path.join(folder, files_name)
@@ -173,7 +173,7 @@ def _write(backup, store, note, folder, names, renderer, printer):
             target = os.path.join(files_dir, *parts)
             os.makedirs(os.path.dirname(target), exist_ok=True)
             try:
-                backup.extract(entry, target)
+                store.save(entry, target)
             except BackupError as e:
                 if os.path.exists(target):
                     os.remove(target)
