@@ -12,6 +12,7 @@ import sys
 import tempfile
 import threading
 import unittest
+import zipfile
 import xml.etree.ElementTree as ElementTree
 from http.server import ThreadingHTTPServer
 
@@ -158,7 +159,7 @@ class Plain(WithBackup):
         self.assertIn("<td><p>e &amp; f</p>", page)
         self.assertIn("#tag", page)
         problems = [p for _, p in result["incomplete"]]
-        self.assertEqual(len(problems), 5)
+        self.assertEqual(len(problems), 6)
         self.assertIn("exported a preview", problems[0])
         self.assertIn("record missing", problems[1])
         folder = "On My iPhone/Notes/Drawings without images files/"
@@ -169,7 +170,8 @@ class Plain(WithBackup):
         self.assertIn('<img src="Drawings%20without%20images%20files/Drawing.svg"',
                       files["On My iPhone/Notes/Drawings without images.html"].decode())
         self.assertEqual(sum("; redrawn from" in p for p in problems), 2)
-        self.assertIn("starts 6472773f756e6b6e", problems[-1])
+        self.assertIn("starts 6472773f756e6b6e", problems[-2])
+        self.assertIn("neither an image nor strokes", problems[-1])
         report = files["Export report.txt"].decode()
         for title in ("Private thoughts", "Never downloaded", "No data row", "Corrupt"):
             self.assertIn(title, report)
@@ -194,7 +196,7 @@ class Plain(WithBackup):
             self.addCleanup(pdf.extra_arguments.clear)
         result, files = self.run_export("pdf")
         self.assertEqual(result["exported"], 9)
-        self.assertEqual(len(result["incomplete"]), 5)
+        self.assertEqual(len(result["incomplete"]), 6)
         pages = [p for p in files if p.endswith(".pdf") and " files/" not in p]
         self.assertEqual(len(pages), 9)
         self.assertTrue(all(files[p].startswith(b"%PDF-") for p in pages))
@@ -387,6 +389,31 @@ class CommandLine(WithBackup):
             status, _, err = self.run_cli("export", self.path, "--password-stdin", "-o", temp)
             self.assertEqual(status, 3)
             self.assertIn("Locked note", err)
+
+    def test_debug(self):
+        with tempfile.TemporaryDirectory() as temp:
+            target = os.path.join(temp, "d.zip")
+            args = ["debug", self.path, "--password-stdin", "-o", target]
+            status, out, _ = self.run_cli(*args)
+            self.assertEqual(status, 0)
+            self.assertIn("com.apple.drawing.2: neither an image nor strokes", out)
+            self.assertIn("starts 6472773f756e6b6e", out)
+            with zipfile.ZipFile(target) as archive:
+                report = json.loads(archive.read("report.json"))
+                everything = b"".join(map(archive.read, archive.namelist()))
+                notes = {n["id"]: n for n in report["notes"]}
+                self.assertEqual(sorted(notes), ["n11", "n13", "n14", "n15", "n20"])
+                bad = notes["n20"]["attachments"][2]["record"][0]
+                blob = next(v for v in bad.values() if isinstance(v, dict))
+                self.assertEqual(archive.read(blob["file"]), b"drw?unknown")
+                preview = notes["n11"]["attachments"][0]
+                self.assertIn(b"large preview", [archive.read(f["file"]) for f in preview["files"]])
+            self.assertNotIn(b"private", everything)
+            self.assertNotIn(b"pears", everything)
+            self.assertEqual(self.run_cli(*args)[0], 1)     # does not overwrite
+            self.assertEqual(self.run_cli("debug", self.path, "--password-stdin", "--note", "n10",
+                                          "-o", target + "2")[0], 0)
+            self.assertFalse(os.path.exists(target + "2"))
 
     def test_errors(self):
         for args, password, message in (

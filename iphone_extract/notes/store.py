@@ -83,7 +83,7 @@ class _Database:
 class NotesStore:
     def __init__(self, backup):
         self._backup = backup
-        self._modern = self._legacy = None
+        self.modern = self._legacy = None
         self.notes = []
         self.warnings = []
         self._account_dirs = []
@@ -95,21 +95,21 @@ class NotesStore:
                         load(_Database(db))
                 except (sqlite3.DatabaseError, BackupError) as e:
                     self.warnings.append("%s could not be read: %s" % (source[1], e))
-            if self._modern is None and self._legacy is None and not self.warnings:
+            if self.modern is None and self._legacy is None and not self.warnings:
                 self.warnings.append("This backup contains no Notes database.")
         except Exception:
             self.close()
             raise
 
     def close(self):
-        for database in (self._modern, self._legacy):
+        for database in (self.modern, self._legacy):
             if database is not None:
                 database.db.close()
 
     # NoteStore.sqlite
 
     def _load_modern(self, database):
-        self._modern = database
+        self.modern = database
         if not {"ZICCLOUDSYNCINGOBJECT", "ZICNOTEDATA"} <= database.tables:
             self.warnings.append("NoteStore.sqlite has an unrecognised layout.")
             return
@@ -190,10 +190,10 @@ class NotesStore:
 
     def attachment(self, identifier, uti):
         """Resolve an attachment reference found in a note body."""
-        row = next(self._modern.rows(
+        row = next(self.modern.rows(
             "ZICCLOUDSYNCINGOBJECT",
             ["ZTYPEUTI", "ZTYPEUTI1", "ZALTTEXT", "ZURLSTRING", "ZMEDIA",
-             "ZMERGEABLEDATA1", "ZMERGEABLEDATA"],
+             "ZMERGEABLEDATA1", "ZMERGEABLEDATA", "ZMERGEABLEDATA2"],
             "ZIDENTIFIER = ?", (identifier,)), None)
         if row is None:
             return self._problem("attachment record missing (%s)" % (uti or "unknown type"))
@@ -206,7 +206,7 @@ class NotesStore:
             result = Attachment("link")
             result.url = row["ZURLSTRING"] or ""
             return result if result.url else self._problem("web link has no address")
-        merged = row["ZMERGEABLEDATA1"] or row["ZMERGEABLEDATA"]
+        merged = row["ZMERGEABLEDATA1"] or row["ZMERGEABLEDATA"] or row["ZMERGEABLEDATA2"]
         if uti in ("com.apple.notes.table", "com.apple.notes.gallery"):
             if merged is None:
                 return self._problem("%s has no data" % uti.rsplit(".", 1)[1])
@@ -240,7 +240,7 @@ class NotesStore:
 
     def _files(self, identifier, uti, media_key, merged):
         result = Attachment("files")
-        media = next(self._modern.rows(
+        media = next(self.modern.rows(
             "ZICCLOUDSYNCINGOBJECT", ["ZIDENTIFIER", "ZFILENAME"], "Z_PK = ?", (media_key,)), None)
         if media and media["ZIDENTIFIER"]:
             # Media/<id>/[<generation>/]<file name>; the file name can be a folder (a package).
@@ -259,8 +259,11 @@ class NotesStore:
         if previews:
             result.files = [max(previews, key=self._preview_area)]
             result.problem = "original file not in the backup; exported a preview (%s)" % uti
-        if uti in ("com.apple.drawing", "com.apple.drawing.2") and merged:
-            self._redraw(result, merged, uti)
+        if uti in ("com.apple.drawing", "com.apple.drawing.2"):
+            if merged:
+                self._redraw(result, merged, uti)
+            elif not previews:
+                result.problem = "neither an image nor strokes are in the backup (%s)" % uti
         elif not previews:
             result.problem = "file not in the backup (%s)" % uti
         return result

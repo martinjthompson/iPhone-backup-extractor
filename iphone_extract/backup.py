@@ -239,8 +239,19 @@ class Backup:
                            (domain, len(prefix), prefix))
 
     def find_containing(self, domain, text):
-        """Files whose path contains `text` (case-sensitive)."""
-        return self._query("domain = ? AND instr(relativePath, ?) > 0", (domain, text))
+        """Files whose path contains `text` (case-sensitive); any domain if None."""
+        return self._query("(?1 IS NULL OR domain = ?1) AND instr(relativePath, ?2) > 0",
+                           (domain, text))
+
+    def read(self, entry):
+        """Contents of a file in the backup."""
+        target = os.path.join(tempfile.mkdtemp(dir=self._temp), "file")
+        try:
+            self.extract(entry, target)
+            with open(target, "rb") as f:
+                return f.read()
+        finally:
+            shutil.rmtree(os.path.dirname(target), ignore_errors=True)
 
     def extract(self, entry, target):
         """Copy a file out of the backup, decrypting it if needed."""

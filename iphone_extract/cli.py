@@ -12,8 +12,8 @@ import sys
 import unicodedata
 
 from . import backup as backups
-from . import server
-from .notes import export as notes_export
+from . import server, version
+from .notes import debug, export as notes_export
 from .notes.store import OK, NotesStore
 
 EXIT_ERROR, EXIT_INCOMPLETE = 1, 3
@@ -142,9 +142,35 @@ def _export(args, backup, store):
     return EXIT_INCOMPLETE if result["skipped"] or result["incomplete"] else 0
 
 
+def _debug(args, backup, store):
+    target = os.path.abspath(os.path.expanduser(args.output))
+    if notes_export.is_inside(target, backup.path):
+        raise backups.BackupError("Choose a destination outside the backup folder")
+    found = debug.write(backup, store, _select(args, store), backups.describe(backup.path), target)
+    print("Notes Extractor %s" % version())
+    for note in found:
+        print("%s  %s" % (note["id"], _printable(note["problem"] or " / ".join(note["folder"]))))
+        for a in note["attachments"]:
+            print("  %s: %s" % (_printable(a["type"]), _printable(a["problem"])))
+            for row in a["record"]:
+                for column, value in sorted(row.items()):
+                    if isinstance(value, dict):
+                        print("    %s: %d bytes, starts %s" % (column, value["bytes"], value["starts"]))
+            for f in a["files"]:
+                print("    file: %s (%s)" % (_printable(f["path"]), f.get("error") or "%d bytes" % f["bytes"]))
+    if not found:
+        os.remove(target)
+        print("No problems found in the selected notes", file=sys.stderr)
+        return 0
+    print("\nWrote %s\nIt contains the affected attachments and their records, unencrypted. "
+          "Look through it before sending it to anyone." % target, file=sys.stderr)
+    return 0
+
+
 def _parser():
     parser = argparse.ArgumentParser(prog="notes-extractor", description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--version", action="version", version="%(prog)s " + version())
     parser.add_argument("--no-browser", action="store_true",
                         help="with no command: print the address instead of opening a browser")
     commands = parser.add_subparsers(dest="command", metavar="COMMAND")
@@ -173,6 +199,12 @@ def _parser():
                    help="where to create the export folder (default: %(default)s)")
     p.add_argument("-f", "--format", choices=notes_export.FORMATS, default="html",
                    help="default: %(default)s")
+
+    p = commands.add_parser("debug", parents=[source],
+                            help="collect data on notes and attachments that have problems",
+                            description="Writes a zip with the records and files behind each problem.")
+    p.add_argument("-o", "--output", metavar="ZIP", default="notes-debug.zip",
+                   help="file to create (default: %(default)s)")
     return parser
 
 
@@ -183,6 +215,8 @@ def _run(args):
         return _with_notes(args, _list)
     if args.command == "export":
         return _with_notes(args, _export)
+    if args.command == "debug":
+        return _with_notes(args, _debug)
     server.main(open_browser=not args.no_browser)
     return 0
 

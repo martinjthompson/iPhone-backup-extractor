@@ -214,7 +214,8 @@ def sample_files(era="new"):
     add_note(20, "Drawings without images", body(
         attached("DRAW-NEW", "com.apple.drawing.2"), ("\n",),
         attached("DRAW-OLD", "com.apple.drawing"), ("\n",),
-        attached("DRAW-BAD", "com.apple.drawing.2")), folder=5, **{account: 4})
+        attached("DRAW-BAD", "com.apple.drawing.2"), ("\n",),
+        attached("DRAW-NONE", "com.apple.drawing.2")), folder=5, **{account: 4})
     objects += [{"Z_PK": 4, "Z_ENT": 14, "ZNAME": "On My iPhone", "ZIDENTIFIER": "LocalAccount"},
                 {"Z_PK": 5, "Z_ENT": 15, "ZTITLE2": "Notes", "ZOWNER": 4, "ZIDENTIFIER": "F3"}]
     datas.append({"Z_PK": 99, "ZNOTE": 9999, "ZDATA": body(("Orphan body",))})
@@ -223,6 +224,8 @@ def sample_files(era="new"):
     objects += [
         {"Z_PK": 50, "ZIDENTIFIER": "DRAW-NEW", "ZTYPEUTI": "com.apple.drawing.2", merged: pencilkit_drawing()},
         {"Z_PK": 51, "ZIDENTIFIER": "DRAW-OLD", "ZTYPEUTI": "com.apple.drawing", merged: older_drawing()},
+        {"Z_PK": 53, "ZIDENTIFIER": "DRAW-NONE", "ZTYPEUTI": "com.apple.drawing.2",
+         "ZSERVERRECORDDATA": b"private"},
         {"Z_PK": 52, "ZIDENTIFIER": "DRAW-BAD", "ZTYPEUTI": "com.apple.drawing.2", merged: b"drw?unknown"},
     ]
     media = {"ZGENERATION1": "1_GEN"} if new else {}

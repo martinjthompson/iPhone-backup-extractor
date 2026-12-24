@@ -37,6 +37,16 @@ The backup password is prompted for. In scripts, pipe it in with
 `--password-stdin`; it is not accepted as an argument, where other users could
 see it. `export` exits with 0 if complete, 3 if anything was not exported, 1 on error.
 
+### Reporting a problem
+
+    uv run notes-extractor debug BACKUP --search TITLE
+
+This prints a summary and writes `notes-debug.zip`, holding the database records,
+binary data and backup files behind each problem in the matching notes. It is not
+encrypted. It leaves out the text of readable notes, but can include attachments
+and the body of a damaged note, so look through it before sending it, and do not
+post it publicly.
+
 ### Mac: access to backups
 
 macOS protects `~/Library/Application Support/MobileSync/Backup`. If access is
