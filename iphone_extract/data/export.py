@@ -23,6 +23,7 @@ class _Folder:
             raise BackupError("Choose a destination outside the backup folder")
         self._taken = {}
         self._folders = {}
+        self._next = {}         # the next number to try for a name
         self.backup = backup
         self.skipped = []
         self.files = 0
@@ -39,10 +40,13 @@ class _Folder:
         stem, dot, extension = name.rpartition(".")
         if not stem:
             stem, dot, extension = name, "", ""
-        candidate, n = name, 1
+        key = folder, unicodedata.normalize("NFC", name).casefold()
+        n = self._next.get(key, 1)
+        candidate = name if n == 1 else "%s (%d)%s%s" % (stem, n, dot, extension)
         while unicodedata.normalize("NFC", candidate).casefold() in used:
             n += 1
             candidate = "%s (%d)%s%s" % (stem, n, dot, extension)
+        self._next[key] = n + 1
         used.add(unicodedata.normalize("NFC", candidate).casefold())
         return os.path.join(folder, candidate)
 

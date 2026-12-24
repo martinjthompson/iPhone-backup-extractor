@@ -17,6 +17,7 @@ from . import backup as backups
 from . import server, version
 from .data import export as data_export
 from .data.kinds import BY_KEY, KINDS, Library
+from .data.progress import Progress
 from .data.recover import DEFAULT, KINDS as RECOVERABLE, LAYOUTS, NOTE_FORMATS, VERSIONS, Options, Recovery
 from .notes import debug, export as notes_export
 from .notes.store import OK, NotesStore
@@ -130,7 +131,7 @@ def _list(args, backup, store):
 
 
 @contextlib.contextmanager
-def _progress(action="Exporting"):
+def _progress():
     """A function that shows progress on one line of a terminal, at most ten times a second."""
     show, last = sys.stderr.isatty(), 0
 
@@ -138,13 +139,32 @@ def _progress(action="Exporting"):
         nonlocal last
         if show and (done == total or time.monotonic() - last > 0.1):
             last = time.monotonic()
-            print("\r%s %d of %d" % (action, done, total), end="", file=sys.stderr, flush=True)
+            print("\rExporting %d of %d" % (done, total), end="", file=sys.stderr, flush=True)
 
     try:
         yield progress
     finally:
         if show:
             print(file=sys.stderr)
+
+
+@contextlib.contextmanager
+def _sections():
+    """Progress of a check or a recovery, shown on one line of a terminal every three seconds."""
+    show, last = sys.stderr.isatty(), time.monotonic()
+
+    def report(progress):
+        nonlocal last
+        if show and time.monotonic() - last >= 3:
+            last = time.monotonic()
+            print("\r\x1b[K%s; %s" % (progress.section_text(), progress.overall_text()),
+                  end="", file=sys.stderr, flush=True)
+
+    try:
+        yield Progress(report)
+    finally:
+        if show:
+            print("\r\x1b[K", end="", file=sys.stderr, flush=True)
 
 
 def _export(args, backup, store):
@@ -244,13 +264,14 @@ def _recover(args, backup, store):
         args.format, args.list_format))
     kinds = args.kind or list(RECOVERABLE)
     if args.dry_run:
-        plan = recovery.plan(kinds)
+        with _sections() as progress:
+            plan = recovery.plan(kinds, progress)
         for kind, n in plan["kinds"].items():
             print("%-12s %7d to recover (%.1f MB), %d already recovered, %d not in the backup or unreadable"
                   % (kind, n["new"], n["bytes"] / 1e6, n["done"], n["unavailable"]))
         print("Free space: %.1f GB" % (plan["free"] / 1e9))
         return 0
-    with _progress("Recovering") as progress:
+    with _sections() as progress:
         result = recovery.run(kinds, progress)
     for kind, n in result["counts"].items():
         print("%s: %d recovered, %d already recovered" % (RECOVERABLE[kind], n["recovered"], n["unchanged"]),

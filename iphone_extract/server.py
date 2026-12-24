@@ -4,6 +4,7 @@ Every API call needs a random per-run token, so other web pages cannot use it.
 Passwords arrive in a request body, are used once, and are not logged or stored.
 """
 
+import contextlib
 import datetime
 import hmac
 import json
@@ -21,6 +22,7 @@ from . import backup as backups
 from .data import export as data_export
 from .data.files import Browser
 from .data.kinds import Library
+from .data.progress import Progress
 from .data.recover import DEFAULT, KINDS, Options, Recovery, can_convert
 from .notes import export as notes_export
 from .notes.store import NotesStore
@@ -40,7 +42,7 @@ class App:
         self.library = None
         self.browser = None
         self.progress = [0, 0]
-        self.checking = [0, ""]     # fraction and kind, while a recovery is planned
+        self.activity = None        # Progress of a check or a recovery
         self.last_export = None
 
     def close(self):
@@ -117,22 +119,21 @@ class App:
         return Recovery(self.backup, self.store, self.library, request["destination"],
                         Options(**request["options"]))
 
-    def api_plan(self, request):
-        def progress(fraction, title):
-            # Several databases can be read for one kind; the bar does not go back.
-            self.checking = [max(fraction, self.checking[0]), title]
-
+    @contextlib.contextmanager
+    def _shown(self):
+        self.activity = Progress()
         try:
-            return self._recovery(request).plan(KINDS, progress)
+            yield self.activity
         finally:
-            self.checking = [0, ""]
+            self.activity = None
+
+    def api_plan(self, request):
+        with self._shown() as progress:
+            return self._recovery(request).plan(KINDS, progress)
 
     def api_recover(self, request):
-        def progress(done, total):
-            self.progress = [done, total]
-
-        self.progress = [0, 0]
-        result = self._recovery(request).run(request["kinds"], progress)
+        with self._shown() as progress:
+            result = self._recovery(request).run(request["kinds"], progress)
         self.last_export = result["folder"]
         return result
 
@@ -276,7 +277,8 @@ def _handler(app):
             except ValueError:
                 return self._json(400, {"error": "Bad request"})
             if self.path == "/api/progress":
-                return self._json(200, {"progress": app.progress, "checking": app.checking})
+                activity = app.activity
+                return self._json(200, {"progress": app.progress, "activity": activity and activity.state()})
             if self.path == "/api/quit":
                 self._json(200, {})
                 threading.Thread(target=self.server.shutdown).start()

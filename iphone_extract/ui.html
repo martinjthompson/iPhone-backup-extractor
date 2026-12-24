@@ -41,6 +41,9 @@ nav p { margin: .8em .7em .2em; font-size: .9em; }
 #recover fieldset { border: 1px solid var(--line); border-radius: .4em; margin: .8em 0; max-width: 52em; display: grid; grid-template-columns: repeat(auto-fit, minmax(22em, 1fr)); gap: .5em 1.5em; }
 #recover fieldset label { display: flex; align-items: center; gap: .5em; }
 #recoverTo { width: 26em; }
+#activity { max-width: 36em; }
+#activity label { display: block; margin: .4em 0; }
+#activity progress { display: block; width: 100%; }
 #recoverNow { font-weight: 600; }
 #crumbs { padding: .5em .6em; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }
 #crumbs .folder { display: inline; }
@@ -90,12 +93,17 @@ iframe { width: 100%; height: 100%; border: 0; background: #fff; }
   <section id="recover" hidden>
     <h2 id="phone"></h2>
     <div id="which" class="dim"></div>
+    <div id="activity" hidden>
+      <div id="doing"></div>
+      <label><span id="overallText"></span><progress id="overall" max="1"></progress></label>
+      <label><span id="sectionText"></span><progress id="section" max="1"></progress></label>
+    </div>
     <p class="dim">Choose what to recover. Anything already in the folder and unchanged is skipped.</p>
     <table><thead><tr><th><input id="everyKind" type="checkbox" checked aria-label="Select all kinds"></th><th>Kind</th>
       <th class="number">To recover</th><th class="number">Size</th><th class="number">Already recovered</th>
       <th class="number">Not in backup or unreadable</th></tr></thead><tbody id="plan"></tbody></table>
     <p><label>Recover to <input id="recoverTo"></label> <button id="pickRecover" hidden>Choose…</button></p>
-    <p><button id="recoverNow" disabled>Recover</button> <progress id="checked" max="1" value="0" aria-label="Checking the backup" hidden></progress> <span id="planned" class="dim"></span></p>
+    <p><button id="recoverNow" disabled>Recover</button> <span id="planned" class="dim"></span></p>
     <fieldset><legend>Options</legend>
       <label>From <input id="since" type="date"></label>
       <label>To <input id="until" type="date"></label>
@@ -264,21 +272,11 @@ async function preview() {
   const mine = ++planTurn;
   plan = null;
   $("recoverNow").disabled = true;
-  const waiting = "Comparing the backup with the folder";
-  $("planned").textContent = waiting + "…"; $("planned").className = "dim";
-  $("checked").value = 0; $("checked").hidden = false;
-  const timer = setInterval(async () => {
-    try {
-      const {checking: [fraction, title]} = await api("progress");
-      if (mine !== planTurn || $("checked").hidden) return;
-      $("checked").value = fraction;
-      if (title) $("planned").textContent = waiting + ": " + title + ", " + Math.floor(fraction * 100) + "%";
-    } catch {}
-  }, 250);
+  $("planned").textContent = "";
+  const stop = follow("Comparing the backup with the folder. Nothing is recovered yet.");
   try {
     const found = await api("plan", recovery());
     if (mine !== planTurn) return;
-    $("checked").hidden = true;
     plan = found;
     for (const row of $("plan").children) {
       const p = plan.kinds[row.dataset.kind], cells = row.children;
@@ -288,8 +286,26 @@ async function preview() {
     }
     summarise();
   } catch (e) {
-    if (mine === planTurn) { $("checked").hidden = true; $("planned").textContent = e.message; $("planned").className = "bad"; }
-  } finally { clearInterval(timer); }
+    if (mine === planTurn) { $("planned").textContent = e.message; $("planned").className = "bad"; }
+  } finally { stop(); }
+}
+let following = 0;
+function follow(text) {
+  // Shows the progress of a check or a recovery every three seconds. Returns a function that ends it.
+  const mine = ++following;
+  $("doing").textContent = text;
+  $("overallText").textContent = "Starting"; $("sectionText").textContent = "";
+  $("overall").removeAttribute("value"); $("section").removeAttribute("value");
+  $("activity").hidden = false;
+  const timer = setInterval(async () => {
+    try {
+      const {activity} = await api("progress");
+      if (mine !== following || !activity) return;
+      $("overall").value = activity.fraction; $("overallText").textContent = activity.overall_text;
+      $("section").value = activity.section; $("sectionText").textContent = activity.section_text;
+    } catch {}
+  }, 3000);
+  return () => { clearInterval(timer); if (mine === following) $("activity").hidden = true; };
 }
 function summarise() {
   const kinds = chosenKinds();
@@ -310,11 +326,13 @@ for (const id of ["since", "until", "layout", "versions", "live", "jpeg", "noteF
   $(id).onchange = preview;
 $("recoverNow").onclick = async e => {
   planTurn++;
-  $("checked").hidden = true;
+  $("planned").textContent = "";
+  const stop = follow("Recovering to " + $("recoverTo").value);
   await exporting(e.target, () => api("recover", {kinds: chosenKinds(), ...recovery()}), r => {
     const total = name => Object.values(r.counts).reduce((n, c) => n + c[name], 0);
     return plural(total("recovered"), "item") + ", skipped " + total("unchanged").toLocaleString() + " already recovered,";
   }, "Recover");
+  stop();
   preview();
 };
 async function countKinds(keys) {
@@ -636,7 +654,7 @@ for (const th of document.querySelectorAll("[data-sort]")) th.onclick = () => {
   down = sort === th.dataset.sort ? !down : false; sort = th.dataset.sort; draw();
 };
 const exporting = (button, start, describe, verb = "Export") => busy(button, verb + "ing…", async () => {
-  const timer = setInterval(async () => {
+  const timer = verb === "Export" && setInterval(async () => {
     try { const {progress: [done, total]} = await api("progress"); if (total) say(verb + "ing " + done + " of " + total + "…"); } catch {}
   }, 700);
   try {

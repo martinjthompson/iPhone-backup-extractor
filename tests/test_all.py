@@ -26,6 +26,7 @@ from iphone_extract import backup as backups, crypto, pdf, server
 from iphone_extract.data import export as data_export, recover
 from iphone_extract.data.files import Browser
 from iphone_extract.data.kinds import KINDS, Library, attributed_text
+from iphone_extract.data.progress import Progress
 from iphone_extract.notes import body, drawing, export, render
 from iphone_extract.notes.store import NotesStore
 
@@ -443,13 +444,18 @@ class Recover(unittest.TestCase):
 
     def test_second_run_does_nothing(self):
         seen = []
-        plan = self.recovery().plan(recover.KINDS, lambda *step: seen.append(step))
-        self.assertEqual(list(dict.fromkeys(t for _, t in seen)), list(recover.KINDS.values()))
-        self.assertTrue(all(0 <= f <= 1 for f, _ in seen))
-        self.assertGreater(len({f for f, t in seen if t == "Photos"}), 2)
+        watch = Progress(lambda p: seen.append((p.title, p.fraction, p.section_text())))
+        plan = self.recovery().plan(recover.KINDS, watch)
+        self.assertEqual(list(dict.fromkeys(t for t, _, _ in seen)), list(recover.KINDS.values()))
+        self.assertEqual([f for _, f, _ in seen], sorted(f for _, f, _ in seen))
+        texts = [t for _, _, t in seen]
+        self.assertIn("Messages: reading 0 of 5", texts)
+        self.assertIn("Notes: comparing 0 of 9", texts)
         self.assertFalse(os.path.exists(self.out))
         self.assertEqual(sum(k["new"] for k in plan["kinds"].values()), 16)
-        self.assertEqual(self.run_all(), 16)
+        seen.clear()
+        self.recovery().run(recover.KINDS, watch)
+        self.assertIn("Notes: recovering 9 of 9", [t for _, _, t in seen])
         names = self.names()
         for name in ("IMG_0001.PNG", "IMG_0001.MOV", "IMG_0001 edited.png", "Tune.m4a", "Attachments.html",
                      "Attachments files/Report.pdf", "Messages.csv", "Messages files/pic.png",
@@ -524,6 +530,20 @@ class Recover(unittest.TestCase):
             with open(os.path.join(self.out, ".iphone-recovered.json"), "w") as f:
                 f.write(damaged)
             self.assertEqual(self.run_all(["photos", "voice-memos"]), 0)
+        self.assertEqual(self.names(), names)
+
+    def test_many_files_with_one_name(self):
+        for n in range(30):
+            self.files["CameraRollDomain", "Media/DCIM/%dAPPLE/IMG_0001.JPG" % (200 + n)] = b"%03d" % n
+        self.open(modified={k: 1750000000 + 60 * int(k[1][11:14]) for k in self.files if "APPLE/IMG_0001.JPG" in k[1]})
+        self.assertEqual(self.run_all(["photos"]), 31)
+        names = self.names()
+        self.assertEqual({self.read(n) for n in names if n.endswith(".JPG")}, {b"%03d" % n for n in range(30)})
+        os.remove(os.path.join(self.out, ".iphone-recovered.json"))
+        self.assertEqual(self.run_all(["photos"]), 0)
+        self.open(device="UDID-2", modified={
+            k: 1750000000 + 60 * int(k[1][11:14]) for k in self.files if "APPLE/IMG_0001.JPG" in k[1]})
+        self.assertEqual(self.run_all(["photos"]), 0)       # the same photos on a new phone
         self.assertEqual(self.names(), names)
 
     def test_resumes_after_interruption(self):
@@ -608,6 +628,27 @@ class Recover(unittest.TestCase):
 
 class RecoverEncrypted(Recover):
     password = PASSWORD
+
+
+class ProgressEstimate(unittest.TestCase):
+    def test_time_left(self):
+        now = [0]
+        progress = Progress(clock=lambda: now[0])
+        self.assertEqual(progress.section_text(), "Preparing")
+        progress.expect({"a": 1, "b": 3})
+        progress.begin("a", "Photos", "comparing")
+        self.assertIsNone(progress.seconds_left())
+        now[0] = 10
+        progress.step(0.5, 1500, 3000)
+        self.assertEqual(progress.section_text(), "Photos: comparing 1,500 of 3,000")
+        self.assertEqual(progress.seconds_left(), 70)       # half a unit took 10 s; 3.5 remain
+        self.assertEqual(progress.overall_text(), "12% overall, about 1 minute left")
+        progress.begin("b", "Notes")
+        progress.revise("b", 30)
+        progress.step(0.1)
+        self.assertEqual(progress.fraction, 0.25)           # does not go back
+        progress.step(1)
+        self.assertEqual((progress.fraction, progress.seconds_left()), (1, 0))
 
 
 class BackupFolder(unittest.TestCase):

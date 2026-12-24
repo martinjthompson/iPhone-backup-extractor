@@ -17,8 +17,10 @@ import filecmp
 import itertools
 import json
 import os
+import re
 import shutil
 import sys
+import time
 import unicodedata
 
 from .. import pdf, version
@@ -28,6 +30,7 @@ from ..notes import export as notes_export
 from ..notes.store import OK
 from . import export as data_export
 from .kinds import BY_KEY
+from .progress import Progress
 
 KINDS = {"photos": "Photos", "videos": "Videos", "notes": "Notes", "voice-memos": "Voice memos",
          "messages": "Messages", "whatsapp": "WhatsApp", "contacts": "Contacts"}
@@ -43,7 +46,14 @@ _CAMERA = "CameraRollDomain"
 _HEIC = (".heic", ".heif")
 _PHOTO_TYPES = _HEIC + (".jpg", ".jpeg", ".png", ".gif", ".tif", ".tiff", ".webp", ".dng", ".bmp")
 _VIDEO_TYPES = (".mov", ".mp4", ".m4v", ".3gp", ".avi")
-_SAVE_EVERY = 200
+_SAVE_EVERY = 5             # seconds
+
+# Expected seconds, measured on Linux with synthetic backups. Only their proportions matter.
+_COPY = 3e-9                # per byte copied out of the backup
+_READ = 8e-9                # per byte of a database, until its number of rows is known
+_READ_ROW = 1e-5
+_COMPARE = 5e-5             # per file or note
+_RECOVER = {"file": 2e-4, "note": 5e-3, "pdf": 0.3, "jpeg": 0.5}
 
 
 def _day(text):
@@ -128,16 +138,12 @@ class _Record:
                         self._items[key] = {"stem": item["stem"], "parts": parts}
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             pass
-        self._owners = {self._fold(path): key for key, item in self._items.items()
+        self._owners = {_fold(path): key for key, item in self._items.items()
                         for part in item["parts"].values() for path, _, _ in part["files"]}
 
     @staticmethod
     def _inside(path):
         return not os.path.isabs(path) and ".." not in path.split("/") and path not in ("", ".")
-
-    @staticmethod
-    def _fold(path):
-        return unicodedata.normalize("NFC", path).casefold()
 
     def _key(self, item):
         return "%s %s" % (self._device, item.key)
@@ -150,15 +156,20 @@ class _Record:
         return self._items.get(self._key(item), {"parts": {}})["parts"].get(part.suffix)
 
     def owner(self, path):
-        """Key, without its device, of the item that a file was recovered for."""
-        key = self._owners.get(self._fold(path))
-        return key and key.partition(" ")[2]
+        """(device, key) of the item that a file was recovered for, or None."""
+        key = self._owners.get(_fold(path))
+        return key and tuple(key.split(" ", 1))
+
+    def may_adopt(self, path, item=None):
+        """Whether a file is not already some item's; it can be the same item's of another phone."""
+        owner = self.owner(path)
+        return owner is None or owner[0] != self._device and item in (None, owner[1])
 
     def put(self, item, part, stem, files, problems=()):
         key = self._key(item)
         found = self._items.setdefault(key, {"stem": stem, "parts": {}})
         found["parts"][part.suffix] = {"state": part.state, "files": files, "problems": list(problems)}
-        self._owners.update({self._fold(p): key for p, _, _ in files})
+        self._owners.update({_fold(p): key for p, _, _ in files})
 
     def save(self):
         with open(self._path + ".new", "w", encoding="utf-8") as f:
@@ -175,9 +186,9 @@ class Recovery:
         self._options = options or Options()
         self._record = _Record(self.root, backup.device_id())
         self._found = {}
-
-    def _watch(self, part):
-        """Told how much of the current kind is done; replaced while planning."""
+        self._loose = None      # files in the folder that no item is recorded for
+        self._next = {}         # the next number to try for a name
+        self._progress = Progress()
 
     # What there is to recover
 
@@ -230,7 +241,7 @@ class Recovery:
         used = set()
         table = self._library.table("photos")
         for index, row in enumerate(table.rows):
-            self._watch(0.5 + 0.3 * index / len(table.rows))
+            self._compared(index, len(table.rows), 0, 0.8)
             date = row.values[0].timestamp() if row.values[0] else None
             kind = "videos" if row.values[1] == "Video" else "photos"
             main = row.files[0][2]
@@ -328,6 +339,10 @@ class Recovery:
                 rows.append((row, date))
         return rows
 
+    def _compared(self, done, total, start, share):
+        if done % 100 == 0:
+            self._progress.step(start + share * done / total, done, total)
+
     def _list(self, kind):
         """The attachments of a list, then the list itself, which refers to them."""
         sources = BY_KEY[kind].find(self._backup)
@@ -335,7 +350,8 @@ class Recovery:
             return [], []
         table, rows = self._library.table(kind), self._rows(kind)
         items, missing, used = [], [("The list", w) for w in table.warnings], set()
-        for row, date in rows:
+        for index, (row, date) in enumerate(rows):
+            self._compared(index, len(rows), 0, 0.8)
             for name, domain, path in row.files:
                 if (domain, path) in used:
                     continue
@@ -380,52 +396,113 @@ class Recovery:
         """Record files of an unrecorded item that are already in the folder."""
         if self._record.stem(item) or item.date is None:
             return
-        for stem in _numbered(item.stem):
-            if self._stat(stem + item.parts[0].suffix) is None:
-                return
+        if self._loose is None:
+            self._loose = self._find_loose()
+        first = item.parts[0].suffix
+        candidates = self._loose.get(_fold(_unnumbered(item.stem + first)), ())
+        for path in candidates:
+            stem = path[:len(path) - len(first)]
+            if not re.fullmatch(re.escape(_fold(item.stem)) + r"( \(\d+\))?", _fold(stem)):
+                continue
             matched = [p for p in item.parts if self._matches(item, p, stem + p.suffix)]
             if item.parts[0] in matched:
                 for part in matched:
                     found = self._stat(stem + part.suffix)
                     self._record.put(item, part, stem, [(stem + part.suffix, found.st_size, found.st_mtime)])
+                candidates.remove(path)
                 return
+
+    def _find_loose(self):
+        """{name without its number: [path]}"""
+        loose = {}
+        for folder, folders, names in os.walk(self.root):
+            folders[:] = [f for f in folders if f != _STAGING]
+            for name in sorted(names):
+                path = os.path.relpath(os.path.join(folder, name), self.root).replace(os.sep, "/")
+                if self._record.may_adopt(path):
+                    loose.setdefault(_fold(_unnumbered(path)), []).append(path)
+        return loose
 
     def _matches(self, item, part, path):
         found = self._stat(path)
         return (found is not None and _same_time(found.st_mtime, item.date)
                 and (item.note is not None or part.jpeg or found.st_size == part.size)
-                and self._record.owner(path) in (None, item.key))
+                and self._record.may_adopt(path, item.key))
 
     def _pending(self, kind):
         """[(item, parts still to recover)]"""
         pending = []
         items = self.items(kind)[0]
         for index, item in enumerate(items):
-            self._watch(0.8 + 0.2 * index / len(items))
+            self._compared(index, len(items), 0.8, 0.2)
             self._adopt(item)
             parts = [p for p in item.parts if not self._done(item, p)]
             if parts:
                 pending.append((item, parts))
         return pending
 
-    def plan(self, kinds, progress=lambda fraction, title: None):
-        """What a run would do, from the backup's index, its databases and the folder.
-
-        `progress` is given the fraction done and the title of the kind being checked.
-        """
+    def plan(self, kinds, progress=None):
+        """What a run would do, from the backup's index, its databases and the folder."""
+        self._progress = progress or Progress()
+        self._progress.expect(self._plan_costs(kinds))
         result = {}
-        try:
-            for number, kind in enumerate(kinds):
-                def watch(part, number=number, kind=kind):
-                    progress((number + part) / len(kinds), KINDS[kind])
-                self._watch = watch
-                # Copying the databases out of the backup is the first half of each kind.
-                self._backup.on_read = lambda done, total: self._watch(0.5 * done / max(total, 1))
-                self._watch(0)
-                result[kind] = self._plan(kind)
-        finally:
-            del self._backup.on_read, self._watch
+        for kind in kinds:
+            self._read(kind)
+            self._progress.begin((kind, "compare"), KINDS[kind], "comparing")
+            result[kind] = self._plan(kind)
         return {"kinds": result, "free": self._free()}
+
+    @staticmethod
+    def _source(kind):
+        """The list that a kind is read from; notes are read when the backup is opened."""
+        return {"videos": "photos", "notes": None}.get(kind, kind)
+
+    def _plan_costs(self, kinds):
+        costs, read = {}, set()
+        for kind in kinds:
+            source = self._source(kind)
+            if source and source not in read and not self._library.is_read(source):
+                read.add(source)
+                size = 0
+                for found in BY_KEY[source].find(self._backup):
+                    for entry in (found, self._backup.find(found.domain, found.path + "-wal")):
+                        size += (entry.details()[0] or 0) if entry else 0
+                costs[kind, "copy"], costs[kind, "read"] = size * _COPY, size * _READ
+            # Photos and videos are compared together.
+            files = {"photos": (_CAMERA, "Media/DCIM/"),
+                     "messages": ("MediaDomain", "Library/SMS/Attachments/")}.get(kind)
+            count = len(self._backup.paths(*files)) if files else 0
+            costs[kind, "compare"] = _COMPARE * (len(self._store.notes) if kind == "notes" else count + 10)
+        return costs
+
+    def _read(self, kind):
+        """Read the list a kind comes from, showing how much is copied and then read."""
+        source = self._source(kind)
+        if source is None or self._library.is_read(source):
+            return
+        progress = self._progress
+        reading = []
+
+        def copied(done, total):
+            if not reading:
+                progress.step(done / max(total, 1), done // 10**6, total // 10**6, "MB")
+
+        def rows(done, total):
+            if not reading:
+                reading.append(True)
+                progress.revise((kind, "read"), total * _READ_ROW)
+                progress.begin((kind, "read"), KINDS[kind], "reading")
+            progress.step(done / max(total, 1), done, total)
+
+        progress.begin((kind, "copy"), KINDS[kind], "copying the database,")
+        self._backup.on_read, self._library.on_rows = copied, rows
+        try:
+            self._library.table(source)
+        finally:
+            del self._backup.on_read
+            self._library.on_rows = None
+        if not reading:
+            progress.begin((kind, "read"), KINDS[kind], "reading")
 
     def _plan(self, kind):
         items, missing = self.items(kind)
@@ -443,7 +520,7 @@ class Recovery:
 
     # Recovering
 
-    def run(self, kinds, progress=lambda done, total: None):
+    def run(self, kinds, progress=None):
         kinds = [k for k in KINDS if k in kinds]
         if not kinds:
             raise BackupError("Choose something to recover")
@@ -462,24 +539,47 @@ class Recovery:
             raise BackupError("Not enough disk space: %.1f GB needed, %.1f GB free"
                               % (needed / 1e9, free / 1e9))
         failed, printer = [], None
+        progress = progress or Progress()
+        costs = [self._cost(item, parts) for item, parts in todo]
+        expected = dict.fromkeys(kinds, 0)
+        for (item, _), cost in zip(todo, costs):
+            expected[item.kind] += cost
+        progress.expect(expected)
         self._staging = os.path.join(self.root, _STAGING)
         try:
             os.makedirs(self.root, exist_ok=True)
             self._clear_staging()
             if browser and any(item.note for item, _ in todo):
                 printer = pdf.Printer(browser)
+            current, spent, number = None, 0, 0
+            saved, pause = time.monotonic(), _SAVE_EVERY
             for index, (item, parts) in enumerate(todo):
-                progress(index, len(todo))
+                if item.kind != current:
+                    current, spent, number = item.kind, 0, 0
+                    progress.begin(current, KINDS[current], "recovering")
+                    total = sum(other.kind == current for other, _ in todo)
+                number += 1
+                progress.step(spent / expected[current], number, total)
+
+                def copied(done, size, spent=spent, cost=costs[index] / len(parts)):
+                    # Shows movement within a long video.
+                    progress.step((spent + cost * done / max(size, 1)) / expected[current])
+                self._backup.on_read = copied
+                spent += costs[index]
                 failures = self._recover(item, parts, printer)
                 failed += [("%s: %s" % (KINDS[item.kind], item.stem + suffix), problem)
                            for suffix, problem in failures]
                 counts[item.kind]["recovered"] += not failures
-                if index % _SAVE_EVERY == _SAVE_EVERY - 1:
+                if time.monotonic() - saved > pause:
+                    before = time.monotonic()
                     self._record.save()
-            progress(len(todo), len(todo))
+                    saved = time.monotonic()
+                    # A long record takes a while to write; spend at most a twentieth of the time on it.
+                    pause = max(_SAVE_EVERY, 20 * (saved - before))
         except OSError as e:
             raise BackupError("Recovery stopped: %s. Run it again to continue from here." % e)
         finally:
+            vars(self._backup).pop("on_read", None)
             if printer:
                 printer.close()
             shutil.rmtree(self._staging, ignore_errors=True)
@@ -494,6 +594,14 @@ class Recovery:
         return {"folder": self.root, "counts": counts, "failed": [list(f) for f in failed],
                 "unavailable": [list(u) for u in unavailable], "problems": [list(p) for p in problems]}
 
+    def _cost(self, item, parts):
+        """Expected seconds to recover parts of an item."""
+        if item.note:
+            return _RECOVER["pdf" if self._options.note_format == "pdf" else "note"]
+        if item.table:
+            return len(item.table.rows) * _READ_ROW
+        return sum(_RECOVER["jpeg" if p.jpeg else "file"] + p.size * _COPY for p in parts)
+
     def _clear_staging(self):
         shutil.rmtree(self._staging, ignore_errors=True)
         os.makedirs(self._staging)
@@ -502,8 +610,11 @@ class Recovery:
         """Recover parts of an item. Returns [(suffix, problem)] for those that failed."""
         stem = self._record.stem(item)
         if stem is None:
-            stem = next(s for s in _numbered(item.stem)
-                        if not any(self._exists(s + x) for x in item.taken_suffixes()))
+            name = _fold(item.stem)
+            for number, stem in _numbered(item.stem, self._next.get(name, 1)):
+                if not any(self._exists(stem + x) for x in item.taken_suffixes()):
+                    break
+            self._next[name] = number + 1
         failures = []
         for part in parts:
             known = self._record.part(item, part)
@@ -512,7 +623,7 @@ class Recovery:
             if replace:
                 final = os.path.splitext(replace[0][0])[0]
             else:
-                final = next(s for s in _numbered(stem) if not self._exists(s + part.suffix)
+                final = next(s for _, s in _numbered(stem) if not self._exists(s + part.suffix)
                              and not (item.note and self._exists(s + " files")))
             try:
                 problems = self._write(item, part, final, printer)
@@ -634,10 +745,18 @@ def _month(date):
         return "Undated"
 
 
-def _numbered(stem):
-    yield stem
-    for n in itertools.count(2):
-        yield "%s (%d)" % (stem, n)
+def _fold(path):
+    return unicodedata.normalize("NFC", path).casefold()
+
+
+def _numbered(stem, start=1):
+    """(number, name) for the names to try; the first has no number."""
+    for n in itertools.count(start):
+        yield n, stem if n == 1 else "%s (%d)" % (stem, n)
+
+
+def _unnumbered(path):
+    return re.sub(r" \(\d+\)(?=(?: edited)?(?:\.[^./]*){0,2}$)", "", path)
 
 
 def _same_time(a, b):

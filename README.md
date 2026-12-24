@@ -86,6 +86,8 @@ Copies photos, videos, notes, voice memos, messages, WhatsApp and contacts, or a
 them, to one folder (default `~/iPhone Recovered`). The page first shows how many items
 and how much space each kind needs, what will be skipped, and the free space.
 
+- **Progress** is shown overall, with an estimate of the time left, and within each kind.
+  It is updated every three seconds.
 - **Repeat runs** skip a file if its size and time in the backup's index are unchanged and
   the recovered file still has the size and time it was given. An interrupted run
   continues when started again. The record is `.iphone-recovered.json` in the folder.
@@ -202,7 +204,8 @@ system's AES library. The second makes a sample backup to try.
 
 - `iphone_extract/backup.py`: finds, unlocks and reads backups. Knows nothing about Notes.
 - `iphone_extract/data/`: other data. `kinds.py` reads each kind, `files.py` browses
-  files, `export.py` writes CSV, JSON and files, `recover.py` recovers to one folder, `table.py` holds a list.
+  files, `export.py` writes CSV, JSON and files, `recover.py` recovers to one folder,
+  `progress.py` estimates the time left, `table.py` holds a list.
 - `iphone_extract/database.py`: reads tables whose columns vary.
 - `iphone_extract/crypto.py`: AES through CommonCrypto (macOS) or libcrypto.
 - `iphone_extract/notes/`: database (`store.py`), note format (`body.py`), output

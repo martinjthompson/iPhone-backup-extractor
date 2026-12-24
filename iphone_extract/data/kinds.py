@@ -385,8 +385,9 @@ def _apps(library, table):
 
 
 class Kind:
-    def __init__(self, key, title, find, load, columns, encrypted_only=False):
+    def __init__(self, key, title, find, load, columns, encrypted_only=False, main=()):
         self.key, self.title = key, title
+        self.main = main        # the tables whose rows are the entries, for showing progress
         self.find, self.load = find, load
         self.columns = [c if isinstance(c, tuple) else (c, TEXT) for c in columns]
         self.encrypted_only = encrypted_only
@@ -395,12 +396,12 @@ class Kind:
 KINDS = [
     Kind("messages", "Messages", _at("Library/SMS/sms.db"), _messages,
          [("Date", DATE), "From", "Address", "Conversation", "Text", "Attachments", "Kind", "Service",
-          ("Read", DATE), ("Deleted", DATE)]),
+          ("Read", DATE), ("Deleted", DATE)], main=("message",)),
     Kind("whatsapp", "WhatsApp", _whatsapp, _whatsapp_messages,
-         [("Date", DATE), "From", "Conversation", "Text", "Attachments"]),
+         [("Date", DATE), "From", "Conversation", "Text", "Attachments"], main=("ZWAMESSAGE",)),
     Kind("contacts", "Contacts", _at("Library/AddressBook/AddressBook.sqlitedb"), _contacts,
          ["Name", "Organisation", "Job", "Phone", "Email", "Address", "Web", "Birthday", "Nickname",
-          "Notes", ("Created", DATE), ("Modified", DATE)]),
+          "Notes", ("Created", DATE), ("Modified", DATE)], main=("ABPerson",)),
     Kind("calls", "Calls", _at("Library/CallHistoryDB/CallHistory.storedata"), _calls,
          [("Date", DATE), "Direction", "Name", "Address", ("Duration", DURATION), "Outcome", "Type",
           "Service", "Location"], encrypted_only=True),
@@ -408,7 +409,7 @@ KINDS = [
          [("Date", DATE), "Name", "From", ("Duration", DURATION), "Transcript", ("Deleted", DATE)]),
     Kind("photos", "Photos and videos", _at("Media/PhotoData/Photos.sqlite", _CAMERA), _photos,
          [("Date", DATE), "Type", "Name", "File", "In backup", "Size", ("Duration", DURATION), "Favourite",
-          "Hidden", ("Deleted", DATE), ("Latitude", NUMBER), ("Longitude", NUMBER)]),
+          "Hidden", ("Deleted", DATE), ("Latitude", NUMBER), ("Longitude", NUMBER)], main=("ZASSET", "ZGENERICASSET")),
     Kind("voice-memos", "Voice memos", _voice_memos, _recordings,
          [("Date", DATE), "Title", ("Duration", DURATION), "Folder", "File"]),
     Kind("calendar", "Calendar", _at("Library/Calendar/Calendar.sqlitedb"), _calendar,
@@ -433,6 +434,10 @@ class Library:
         self.backup = backup
         self._tables = {}
         self._names = None
+        self.on_rows = None     # given (rows read, rows in all) while a kind is read
+
+    def is_read(self, key):
+        return key in self._tables
 
     @property
     def names(self):
@@ -466,7 +471,7 @@ class Library:
             try:
                 with self.backup.database(entry) as db:
                     before = len(table.rows)
-                    kind.load(self, entry, Database(db), table)
+                    kind.load(self, entry, Database(db, kind.main, self.on_rows), table)
                     if len(table.rows) == before and not table.warnings:
                         table.warnings.append("%s has no entries, or a layout that is not recognised." % entry.path)
             except (sqlite3.Error, BackupError) as e:
