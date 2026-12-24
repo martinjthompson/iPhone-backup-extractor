@@ -332,7 +332,7 @@ def other_files():
             {"ROWID": 1, "filename": "~/Library/SMS/Attachments/ab/01/G/pic.png", "transfer_name": "pic.png"},
             {"ROWID": 2, "filename": "/var/mobile/Library/SMS/Attachments/ab/01/G/gone.mov", "transfer_name": "gone.mov"}],
         "message_attachment_join": [{"message_id": 3, "attachment_id": 1}, {"message_id": 3, "attachment_id": 2}]})
-    files["MediaDomain", "Library/SMS/Attachments/ab/01/G/pic.png"] = PNG
+    files["MediaDomain", "Library/SMS/Attachments/ab/01/G/pic.png"] = PNG + b"message"
     shared = "AppDomainGroup-group.net.whatsapp.WhatsApp.shared"
     put(shared, "ChatStorage.sqlite", {
         "ZWACHATSESSION": [{"Z_PK": 1, "ZPARTNERNAME": "Grace", "ZCONTACTJID": "447700900999@s.whatsapp.net"},
@@ -344,7 +344,7 @@ def other_files():
             {"Z_PK": 2, "ZMESSAGEDATE": t + 1.5, "ZISFROMME": 0, "ZTEXT": None, "ZCHATSESSION": 2,
              "ZFROMJID": "1@g.us", "ZGROUPMEMBER": 1}],
         "ZWAMEDIAITEM": [{"ZMESSAGE": 2, "ZMEDIALOCALPATH": "Media/1@g.us/a/b/x.png", "ZTITLE": "Caption"}]})
-    files[shared, "Message/Media/1@g.us/a/b/x.png"] = PNG
+    files[shared, "Message/Media/1@g.us/a/b/x.png"] = PNG + b"whatsapp"
     put("HomeDomain", "Library/CallHistoryDB/CallHistory.storedata", {"ZCALLRECORD": [
         {"ZDATE": t, "ZDURATION": 65.4, "ZADDRESS": b"07700900123", "ZORIGINATED": 0, "ZANSWERED": 1,
          "ZCALLTYPE": 1, "ZSERVICE_PROVIDER": "com.apple.Telephony"},
@@ -365,7 +365,7 @@ def other_files():
         "ZADDITIONALASSETATTRIBUTES": [{"ZASSET": 1, "ZORIGINALFILENAME": "Sunset.png"}]})
     files["CameraRollDomain", "Media/DCIM/100APPLE/IMG_0001.PNG"] = PNG
     files["CameraRollDomain", "Media/DCIM/100APPLE/IMG_0001.MOV"] = b"\0\0\0\x14ftypqt  live"
-    files["CameraRollDomain", "Media/PhotoData/Mutations/DCIM/100APPLE/IMG_0001/Adjustments/FullSizeRender.png"] = PNG
+    files["CameraRollDomain", "Media/PhotoData/Mutations/DCIM/100APPLE/IMG_0001/Adjustments/FullSizeRender.png"] = PNG + b"edited"
     memos = "AppDomainGroup-group.com.apple.VoiceMemos.shared"
     put(memos, "Recordings/CloudRecordings.db", {
         "ZFOLDER": [{"Z_PK": 1, "ZENCRYPTEDNAME": "Ideas"}],

@@ -14,6 +14,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from unittest import mock
 import zipfile
 import xml.etree.ElementTree as ElementTree
 from http.server import ThreadingHTTPServer
@@ -367,8 +368,8 @@ class Data(WithBackup):
     def test_export_lists(self):
         chosen = [(self.library.table(k.key), None) for k in KINDS]
         result, files = self.export(lambda out: data_export.tables(self.backup, chosen, out))
-        self.assertEqual(files["Messages files/pic.png"], make_backup.PNG)
-        self.assertEqual(files["WhatsApp files/x.png"], make_backup.PNG)
+        self.assertEqual(files["Messages files/pic.png"], make_backup.PNG + b"message")
+        self.assertEqual(files["WhatsApp files/x.png"], make_backup.PNG + b"whatsapp")
         self.assertIn("Voicemail files/7.amr", files)
         rows = list(csv.DictReader(io.StringIO(files["Messages.csv"].decode("utf-8-sig"))))
         self.assertEqual((rows[3]["Text"], rows[3]["Address"]), ("'=1+1", "+15550100"))
@@ -615,6 +616,81 @@ class Recover(unittest.TestCase):
         self.assertIn("WhatsApp/WhatsApp.csv", self.names())
         self.assertIn("WhatsApp/WhatsApp.html", self.names())
 
+    # Files with the same content
+
+    pic = "MediaDomain", "Library/SMS/Attachments/ab/01/G/pic.png"
+
+    def whatsapp_file(self):
+        return next(k for k in self.files if k[1].endswith("a/b/x.png"))
+
+    def test_same_content_is_stored_once(self):
+        self.files[self.pic] = self.files[self.whatsapp_file()] = self.files[self.photo]
+        self.open()
+        result = self.recovery().run(list(recover.KINDS))
+        self.assertEqual((result["shared"], result["shared_bytes"]), (2, 2 * len(self.files[self.photo])))
+        self.assertEqual([n for n in self.names() if "Messages files" in n or "WhatsApp files" in n], [])
+        photo = next(n for n in self.names() if n.startswith("IMG_0001.") and n.endswith("PNG"))
+        for page in ("Messages.html", "WhatsApp.html"):
+            self.assertIn('"%s"' % photo, self.read(page).decode())
+        self.assertIn("Messages files/pic.png: %s" % photo, self.read("Recovery report.txt").decode())
+        self.assertEqual(self.run_all(), 0)
+        # The kept file is lost: both are recovered again, and one is kept.
+        os.remove(os.path.join(self.out, photo))
+        self.run_all()
+        self.assertIn(photo, self.names())
+        self.assertNotIn("Messages files/pic.png", self.names())
+        self.assertEqual(self.run_all(), 0)
+        # An attachment that changes gets a file of its own.
+        self.files[self.pic] = b"different"
+        self.open()
+        self.run_all()
+        self.assertEqual(self.read("Messages files/pic.png"), b"different")
+        self.assertEqual(self.read(photo), self.files[self.photo])
+
+    def test_same_content_in_an_existing_folder(self):
+        self.files[self.pic] = self.files[self.photo]
+        self.open()
+        self.run_all(["messages"], list_format="csv")
+        self.run_all(["messages"], layout="type")
+        self.assertIn("Messages files/pic.png", self.names())
+        self.run_all(["photos"], layout="type")         # does not change the messages' files
+        self.assertIn("Messages files/pic.png", self.names())
+        self.assertIn(b"Messages files/pic.png", self.read("Messages.csv"))
+        self.run_all(["messages"])
+        self.assertNotIn("Messages files/pic.png", self.names())
+        for name in ("Messages.csv", "Messages.html"):
+            self.assertIn(b"Photos/IMG_0001.PNG", self.read(name))
+        self.assertEqual(self.run_all(["messages"]), 0)
+
+    def test_same_size_is_not_enough(self):
+        self.files[self.pic] = self.files[self.photo][:-1] + b"?"
+        self.open()
+        self.run_all()
+        self.assertEqual(self.read("Messages files/pic.png"), self.files[self.pic])
+
+    def test_shared_files_are_not_removed_from_other_lists(self):
+        self.files[self.pic] = self.files[self.photo]
+        self.open()
+        self.run_all(["messages"], since="2001-01-01")
+        self.run_all()
+        page = next(n for n in self.names() if n.startswith("Messages from"))
+        self.assertIn(b"Messages%20files/pic.png", self.read(page))
+        self.assertIn("Messages files/pic.png", self.names())
+
+    def test_interrupted_while_storing_once(self):
+        self.files[self.pic] = self.files[self.photo]
+        self.open()
+        self.run_all(["messages"])
+        with mock.patch.object(recover.chat, "write", side_effect=OSError("full")):
+            with self.assertRaises(backups.BackupError):
+                self.recovery().run(list(recover.KINDS))
+        self.assertIn(b"Messages%20files/pic.png", self.read("Messages.html"))
+        self.assertIn("Messages files/pic.png", self.names())       # still linked to
+        self.run_all()
+        self.assertNotIn("Messages files/pic.png", self.names())
+        self.assertIn(b"IMG_0001.PNG", self.read("Messages.html"))
+        self.assertEqual(self.run_all(), 0)
+
     def test_jpeg_copies(self):
         heic = "Media/DCIM/100APPLE/IMG_0009.HEIC"
         self.files["CameraRollDomain", heic] = b"\0\0\0\x18ftypheic picture"
@@ -847,7 +923,7 @@ class Server(WithBackup):
         for token, status in (("wrong", 403), (app.token, 200)):
             connection.request("POST", "/api/content", json.dumps({"id": row["files"][0]["id"]}), {"X-Token": token})
             reply = connection.getresponse()
-            self.assertEqual((reply.status, reply.read() == make_backup.PNG), (status, status == 200))
+            self.assertEqual((reply.status, reply.read() == make_backup.PNG + b"message"), (status, status == 200))
         connection.close()
 
 

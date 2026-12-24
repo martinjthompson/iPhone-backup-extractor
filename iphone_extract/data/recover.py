@@ -10,10 +10,15 @@ A changed note or list replaces the recovered one. Changed photos, videos and
 recordings go beside it, because a phone can reuse a file name after a reset. A
 recovered file that has since been altered is never overwritten. Nothing is
 deleted when it goes from the backup.
+
+Photos, videos, recordings and attachments of messages with the same content are
+stored once: the record and the lists of messages refer to the one that is kept.
+Attachments of notes stay with their notes.
 """
 
 import datetime
 import filecmp
+import hashlib
 import itertools
 import json
 import os
@@ -22,6 +27,7 @@ import shutil
 import sys
 import time
 import unicodedata
+from collections import Counter
 
 from .. import pdf, version
 from ..backup import BackupError
@@ -54,6 +60,7 @@ _SAVE_EVERY = 5             # seconds
 _COPY = 3e-9                # per byte copied out of the backup
 _READ = 8e-9                # per byte of a database, until its number of rows is known
 _READ_ROW = 1e-5
+_HASH = 2e-9                # per byte of the files that have the same size as another
 _COMPARE = 5e-5             # per file or note
 _RECOVER = {"file": 2e-4, "note": 5e-3, "pdf": 0.3, "jpeg": 0.5}
 
@@ -116,6 +123,7 @@ class Item:
         self.parts = list(parts)
         self.note = note
         self.table = table
+        self.others = []            # a list's parts in the other formats
 
     def taken_suffixes(self):
         """Every suffix that must be free for a new item's name to be used."""
@@ -127,21 +135,28 @@ class _Record:
         self._path = os.path.join(folder, _RECORD)
         self._device = device
         self._items = {}
+        self.spare = []             # [path, path of the file kept]: copies to delete once no list links to them
         try:
             with open(self._path, encoding="utf-8") as f:
-                for key, item in json.load(f)["items"].items():
+                saved = json.load(f)
+                self.spare = [[str(p), str(kept)] for p, kept in saved.get("spare", ())
+                              if self._inside(p) and self._inside(kept)]
+                for key, item in saved["items"].items():
                     parts = {}
                     for suffix, part in item["parts"].items():
                         files = [(str(p), int(s), float(t)) for p, s, t in part["files"]]
                         if files and all(self._inside(p) for p, _, _ in files):
                             parts[suffix] = {"state": part["state"], "files": files,
-                                             "problems": [str(p) for p in part["problems"]]}
+                                             "problems": [str(p) for p in part["problems"]],
+                                             "shared": bool(part.get("shared")),
+                                             "sha256": part.get("sha256")}
                     if parts and self._inside(item["stem"]):
                         self._items[key] = {"stem": item["stem"], "parts": parts}
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             pass
-        self._owners = {_fold(path): key for key, item in self._items.items()
-                        for part in item["parts"].values() for path, _, _ in part["files"]}
+        self._owners = {}
+        for key, part in sorted(self.parts(), key=lambda p: not p[1]["shared"]):
+            self._owners.update({_fold(path): key for path, _, _ in part["files"]})
 
     @staticmethod
     def _inside(path):
@@ -167,15 +182,31 @@ class _Record:
         owner = self.owner(path)
         return owner is None or owner[0] != self._device and item in (None, owner[1])
 
-    def put(self, item, part, stem, files, problems=()):
+    def parts(self):
+        """[(key, part)] of every phone, in the order they were recovered."""
+        return [(key, part) for key, item in self._items.items() for part in item["parts"].values()]
+
+    def lists(self, kind):
+        """[(list's key as in Item, suffix, part)] of the lists made of a kind for this phone."""
+        start = "%s list/%s/" % (self._device, kind)
+        return [(key.split(" ", 1)[1], suffix, part) for key, item in self._items.items()
+                if key.startswith(start) for suffix, part in item["parts"].items()]
+
+    def put(self, item, part, stem, files, problems=(), shared=False):
+        """`shared` files are kept for another item with the same content."""
         key = self._key(item)
         found = self._items.setdefault(key, {"stem": stem, "parts": {}})
-        found["parts"][part.suffix] = {"state": part.state, "files": files, "problems": list(problems)}
-        self._owners.update({_fold(p): key for p, _, _ in files})
+        found["parts"][part.suffix] = {"state": part.state, "files": files, "problems": list(problems),
+                                       "shared": shared, "sha256": None}
+        for path, _, _ in files:
+            if shared:
+                self._owners.setdefault(_fold(path), key)
+            else:
+                self._owners[_fold(path)] = key
 
     def save(self):
         with open(self._path + ".new", "w", encoding="utf-8") as f:
-            json.dump({"version": 1, "items": self._items}, f, ensure_ascii=False)
+            json.dump({"version": 1, "items": self._items, "spare": self.spare}, f, ensure_ascii=False)
         os.replace(self._path + ".new", self._path)
 
 
@@ -371,12 +402,14 @@ class Recovery:
             file_format = self._options.list_format
             if file_format == "html" and kind == "contacts":
                 file_format = "csv"         # the page is for conversations
-            if file_format == "html":
-                state += [chat.VERSION, self._options.jpeg]
             period = self._options.period if kind != "contacts" else ""
-            items.append(Item(kind, "list/%s/%s" % (kind, period),
-                              self._place(kind, " ".join(filter(None, [table.title, period])), None),
-                              None, [Part("." + file_format, state)], table=table))
+            parts = {f: Part("." + f, state + [chat.VERSION, self._options.jpeg] if f == "html" else state)
+                     for f in LIST_FORMATS}
+            item = Item(kind, "list/%s/%s" % (kind, period),
+                        self._place(kind, " ".join(filter(None, [table.title, period])), None),
+                        None, [parts.pop(file_format)], table=table)
+            item.others = list(parts.values())
+            items.append(item)
         return items, missing
 
     # What has been recovered already
@@ -545,46 +578,38 @@ class Recovery:
             todo += pending
         needed, free = sum(p.size for _, parts in todo for p in parts), self._free()
         if needed > free:
-            raise BackupError("Not enough disk space: %.1f GB needed, %.1f GB free"
+            raise BackupError("Not enough disk space: up to %.1f GB needed, %.1f GB free"
                               % (needed / 1e9, free / 1e9))
         failed, printer = [], None
         progress = progress or Progress()
-        costs = [self._cost(item, parts) for item, parts in todo]
-        expected = dict.fromkeys(kinds, 0)
-        for (item, _), cost in zip(todo, costs):
-            expected[item.kind] += cost
+        files = [(item, parts) for item, parts in todo if not item.table]
+        lists = [(item, parts) for item, parts in todo if item.table]
+        expected = {kind: sum(self._cost(*t) for t in files if t[0].kind == kind) for kind in kinds}
+        expected["copies"] = self._copies_cost(files)
+        expected.update({(kind, "list"): sum(self._cost(i, i.parts) for i in self.items(kind)[0] if i.table)
+                         for kind in kinds if kind in LISTS})
         progress.expect(expected)
+        self._saved, self._pause = time.monotonic(), _SAVE_EVERY
         self._staging = os.path.join(self.root, _STAGING)
         try:
             os.makedirs(self.root, exist_ok=True)
             self._clear_staging()
-            if browser and any(item.note for item, _ in todo):
+            if browser and any(item.note for item, _ in files):
                 printer = pdf.Printer(browser)
-            current, spent, number = None, 0, 0
-            saved, pause = time.monotonic(), _SAVE_EVERY
-            for index, (item, parts) in enumerate(todo):
-                if item.kind != current:
-                    current, spent, number = item.kind, 0, 0
-                    progress.begin(current, KINDS[current], "recovering")
-                    total = sum(other.kind == current for other, _ in todo)
-                number += 1
-                progress.step(spent / expected[current], number, total)
-
-                def copied(done, size, spent=spent, cost=costs[index] / len(parts)):
-                    # Shows movement within a long video.
-                    progress.step((spent + cost * done / max(size, 1)) / expected[current])
-                self._backup.on_read = copied
-                spent += costs[index]
-                failures = self._recover(item, parts, printer)
-                failed += [("%s: %s" % (KINDS[item.kind], item.stem + suffix), problem)
-                           for suffix, problem in failures]
-                counts[item.kind]["recovered"] += not failures
-                if time.monotonic() - saved > pause:
-                    before = time.monotonic()
-                    self._record.save()
-                    saved = time.monotonic()
-                    # A long record takes a while to write; spend at most a twentieth of the time on it.
-                    pause = max(_SAVE_EVERY, 20 * (saved - before))
+            for kind in kinds:
+                wanted = [t for t in files if t[0].kind == kind]
+                if wanted:
+                    progress.begin(kind, KINDS[kind], "recovering")
+                    failed += self._recover_all(wanted, progress, counts[kind], printer)
+            self._share(kinds, progress)
+            lists = self._lists_to_write(kinds, lists, counts)
+            for kind in kinds:
+                if kind not in lists:
+                    progress.revise((kind, "list"), 0)
+            for kind, wanted in lists.items():
+                progress.begin((kind, "list"), KINDS[kind], "writing the list")
+                failed += self._recover_all(wanted, progress, counts[kind], printer)
+            self._remove_spare()
         except OSError as e:
             raise BackupError("Recovery stopped: %s. Run it again to continue from here." % e)
         finally:
@@ -596,12 +621,160 @@ class Recovery:
                 self._record.save()
             except OSError:
                 pass                # the files themselves are recognised next time
-        problems = [("%s: %s" % (KINDS[kind], item.stem), problem)
-                    for kind in kinds for item in self.items(kind)[0] for part in item.parts
-                    for problem in (self._record.part(item, part) or {"problems": ()})["problems"]]
-        self._report(counts, failed, unavailable, problems)
+        recorded = [(KINDS[kind], item.stem, part, self._record.part(item, part))
+                    for kind in kinds for item in self.items(kind)[0] for part in item.parts]
+        problems = [("%s: %s" % (title, stem), problem) for title, stem, _, known in recorded if known
+                    for problem in known["problems"]]
+        shared = [("%s: %s" % (title, stem + part.suffix), known["files"][0])
+                  for title, stem, part, known in recorded if known and known["shared"]]
+        self._report(counts, failed, unavailable, problems, [(name, f[0]) for name, f in shared])
         return {"folder": self.root, "counts": counts, "failed": [list(f) for f in failed],
+                "shared": len(shared), "shared_bytes": sum(f[1] for _, f in shared),
                 "unavailable": [list(u) for u in unavailable], "problems": [list(p) for p in problems]}
+
+    def _recover_all(self, todo, progress, counts, printer):
+        """Recover [(item, parts)] as one section of the progress. Returns [(name, problem)]."""
+        failed, spent = [], 0
+        costs = [self._cost(item, parts) for item, parts in todo]
+        expected = sum(costs) or 1
+        for number, ((item, parts), cost) in enumerate(zip(todo, costs), 1):
+            progress.step(spent / expected, number, len(todo))
+
+            def copied(done, size, spent=spent, cost=cost / len(parts)):
+                # Shows movement within a long video.
+                progress.step((spent + cost * done / max(size, 1)) / expected)
+            self._backup.on_read = copied
+            spent += cost
+            failures = self._recover(item, parts, printer)
+            failed += [("%s: %s" % (KINDS[item.kind], item.stem + suffix), problem)
+                       for suffix, problem in failures]
+            counts["recovered"] += not failures
+            self._save_sometimes()
+        return failed
+
+    def _save_sometimes(self):
+        if time.monotonic() - self._saved > self._pause:
+            before = time.monotonic()
+            self._record.save()
+            self._saved = time.monotonic()
+            # A long record takes a while to write; spend at most a twentieth of the time on it.
+            self._pause = max(_SAVE_EVERY, 20 * (self._saved - before))
+
+    # Storing files with the same content once
+
+    def _copies_cost(self, files):
+        """Expected seconds to compare files of the same size, before the new ones are recovered."""
+        sizes = {part["files"][0][0]: (part["files"][0][1], part["sha256"])
+                 for key, part in self._record.parts() if _shareable(key)}
+        sizes = list(sizes.values()) + [(p.size, None) for item, parts in files if not item.note for p in parts]
+        count = Counter(size for size, _ in sizes)
+        return sum(size for size, known in sizes if count[size] > 1 and not known) * _HASH
+
+    def _share(self, kinds, progress):
+        """Refer items with the same content to one file, and mark the lists that link to them.
+
+        The other files are deleted after the lists are written, so that no list
+        has broken links if this is interrupted.
+        """
+        sizes = {}                  # {size: {path: [(key, part)]}}
+        for key, part in self._record.parts():
+            path, size, _ = part["files"][0]
+            if size and _shareable(key):
+                sizes.setdefault(size, {}).setdefault(path, []).append((key, part))
+        groups = [paths for paths in sizes.values() if len(paths) > 1]
+        unread = sum(users[0][1]["files"][0][1] for paths in groups for users in paths.values()
+                     if not users[0][1]["sha256"])
+        progress.revise("copies", unread * _HASH)
+        progress.begin("copies", "Identical files", "comparing")
+        kept, read = {}, 0          # {id of a part: the part whose file is kept}
+        for paths in groups:
+            same = {}
+            for path, users in paths.items():
+                part = users[0][1]
+                if not self._intact(part["files"]):
+                    continue
+                if not part["sha256"]:
+                    digest = self._digest(path)
+                    for _, user in users:
+                        user["sha256"] = digest
+                    read += part["files"][0][1]
+                    progress.step(read / unread, read // 10**6, unread // 10**6, "MB")
+                    self._save_sometimes()
+                same.setdefault(part["sha256"], []).append((path, users))
+            for files in same.values():
+                # A photo's own file is kept rather than a message's, and a name with an extension.
+                _, users = min(files, key=lambda f: (min(_attached(key) for key, _ in f[1]),
+                                                     not os.path.splitext(f[0])[1]))
+                kept.update({id(part): users[0][1] for path, others in files for _, part in others
+                             if others is not users})
+        relinked = set()
+        for kind in kinds:
+            if kind == "notes" or not self._may_relink(kind):
+                continue
+            for item in self.items(kind)[0]:
+                for part in item.parts:
+                    known = self._record.part(item, part)
+                    if known and id(known) in kept:
+                        keep = kept[id(known)]
+                        self._record.spare.append([known["files"][0][0], keep["files"][0][0]])
+                        self._record.put(item, part, self._record.stem(item), keep["files"],
+                                         known["problems"], shared=True)
+                        self._record.part(item, part).update(state=known["state"], sha256=keep["sha256"])
+                        relinked.add(kind)
+        for kind in relinked:
+            for _, _, part in self._record.lists(kind):
+                part["state"] = None        # written again next time if this run stops first
+        if relinked:
+            self._record.save()
+
+    def _lists_to_write(self, kinds, pending, counts):
+        """{kind: [(item, parts)]}: the new and changed lists, and every format of those with new links."""
+        found = {}
+        for item, parts in pending:
+            found[item.kind] = [(item, parts)]
+        for kind in kinds:
+            for item in self.items(kind)[0] if kind in LISTS else ():
+                marked = [p for p in item.parts + item.others
+                          if self._marked(self._record.part(item, p))] if item.table else []
+                if marked:
+                    counts[kind]["unchanged"] -= kind not in found
+                    parts = found[kind][0][1] if kind in found else []
+                    found[kind] = [(item, parts + [p for p in marked if p not in parts])]
+        return found
+
+    def _marked(self, part):
+        """Whether a recorded list is in the folder with links that are to change."""
+        return bool(part) and part["state"] is None and self._exists(part["files"][0][0])
+
+    def _may_relink(self, kind):
+        """Whether every list that links to files of a kind can be written again now.
+
+        One for another period, or one that has been altered, cannot.
+        """
+        current = {i.key for i in self.items(kind)[0] if i.table}
+        return all(key in current and self._intact(part["files"])
+                   for key, _, part in self._record.lists(kind) if self._exists(part["files"][0][0]))
+
+    def _digest(self, path):
+        digest = hashlib.sha256()
+        with open(os.path.join(self.root, path), "rb") as f:
+            for block in iter(lambda: f.read(1 << 20), b""):
+                digest.update(block)
+        return digest.hexdigest()
+
+    def _remove_spare(self):
+        """Delete files whose items now refer to another file with the same content."""
+        parts = self._record.parts()
+        if any(self._marked(part) for _, part in parts):
+            return                  # a list still links to them
+        used = {_fold(path) for _, part in parts for path, _, _ in part["files"]}
+        for path, kept in self._record.spare:
+            mine, other = (os.path.join(self.root, p) for p in (path, kept))
+            if (_fold(path) not in used and os.path.isfile(mine) and os.path.isfile(other)
+                    and not os.path.samefile(mine, other) and filecmp.cmp(mine, other, shallow=False)):
+                os.remove(mine)
+                self._remove_empty(os.path.dirname(path))
+        self._record.spare = []
 
     def _cost(self, item, parts):
         """Expected seconds to recover parts of an item."""
@@ -628,6 +801,7 @@ class Recovery:
         for part in parts:
             known = self._record.part(item, part)
             intact = known["files"] if known and self._intact(known["files"]) else []
+            shared = False
             replace = intact if part.entry is None else []
             if replace:
                 final = os.path.splitext(replace[0][0])[0]
@@ -640,10 +814,10 @@ class Recovery:
                 if intact and part.entry and filecmp.cmp(
                         staged, os.path.join(self.root, intact[0][0]), shallow=False):
                     self._clear_staging()       # only its time in the backup changed
-                    files = intact
+                    files, shared = intact, known["shared"]
                 else:
                     files = self._move(final + part.suffix, replace)
-                self._record.put(item, part, stem, files, problems)
+                self._record.put(item, part, stem, files, problems, shared)
             except (BackupError, body.BodyError) as e:
                 failures.append((part.suffix, str(e)))
                 self._clear_staging()
@@ -735,7 +909,7 @@ class Recovery:
                 return              # holds something else
             folder = os.path.dirname(folder)
 
-    def _report(self, counts, failed, unavailable, problems):
+    def _report(self, counts, failed, unavailable, problems, shared):
         try:
             with open(os.path.join(self.root, "Recovery report.txt"), "w", encoding="utf-8") as f:
                 f.write("Notes Extractor %s\nBackup: %s\n" % (version(), self._backup.path))
@@ -745,12 +919,23 @@ class Recovery:
                     f.write("%s: %d recovered, %d already recovered\n"
                             % (KINDS[kind], n["recovered"], n["unchanged"]))
                 for heading, items in (("FAILED", failed), ("NOT RECOVERABLE FROM THIS BACKUP", unavailable),
-                                       ("PROBLEMS", problems)):
+                                       ("PROBLEMS", problems),
+                                       ("SAME CONTENT AS ANOTHER FILE, STORED ONCE", shared)):
                     if items:
                         f.write("\n%s (%d)\n" % (heading, len(items)))
                         f.writelines("- %s: %s\n" % i for i in items)
         except OSError as e:
             raise BackupError("The report could not be written: %s" % e)
+
+
+def _shareable(key):
+    """Whether a recorded item is a file of its own, and not a note or a list."""
+    return not key.split(" ", 1)[1].startswith(("note/", "list/"))
+
+
+def _attached(key):
+    """Whether a recorded item is an attachment of a message."""
+    return "/Library/SMS/" in key or "net.whatsapp" in key
 
 
 def _edited(path):

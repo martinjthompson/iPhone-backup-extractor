@@ -276,6 +276,9 @@ def _recover(args, backup, store):
     for kind, n in result["counts"].items():
         print("%s: %d recovered, %d already recovered" % (RECOVERABLE[kind], n["recovered"], n["unchanged"]),
               file=sys.stderr)
+    if result["shared"]:
+        print("%d files have the same content as another and are stored once, which saves %.1f MB; "
+              "see Recovery report.txt" % (result["shared"], result["shared_bytes"] / 1e6), file=sys.stderr)
     for heading, items in (("Failed", result["failed"]), ("Problem", result["problems"])):
         for label, problem in items:
             print(_printable("%s: %s: %s" % (heading, label, problem)), file=sys.stderr)

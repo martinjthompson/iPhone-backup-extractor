@@ -99,9 +99,16 @@ and how much space each kind needs, what will be skipped, and the free space.
   Differences are reported. This does not check the content.
 - **Messages and WhatsApp** are each one web page, `Messages.html` and `WhatsApp.html`, with
   every conversation and a search. Photos, videos and other files are linked, not inside the
-  page, so keep it beside its files if you move it. Times are in the time zone of the computer
+  page, so move the whole recovered folder, not only the page. Times are in the time zone of the computer
   that opens it. `--list-format csv` or `json` gives a table instead. Contacts are CSV or JSON.
   HEIC photos show only in browsers that support them, such as Safari, or with `--jpeg`.
+- **Identical files** among photos, videos, voice memos and attachments of messages are stored
+  once, found by size and then SHA-256. Both message pages link to the one that is kept: the
+  one in Photos if there is one. Copies recovered earlier are deleted from the folder after a
+  byte-by-byte comparison. `Recovery report.txt` lists them. A photo that was compressed or
+  resized when it was sent is a different file and is kept. Attachments of notes are always kept.
+  Messages' files are left alone while the folder also has a list for another period, or one
+  you have altered, because its links would break.
 - **Period:** `--from` and `--to`, inclusive. Items without a date are left out, except contacts.
 - **Layout:** `--layout together`, `type` or `month`. Attachments of notes and messages are in
   folders beside them. Items already recovered stay where they are.

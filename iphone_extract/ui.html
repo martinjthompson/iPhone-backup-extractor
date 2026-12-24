@@ -663,6 +663,7 @@ const exporting = (button, start, describe, verb = "Export") => busy(button, ver
     const lines = [verb + "ed " + describe(r) + (verb === "Export" ? " to " : " in ") + r.folder];
     if (verb === "Recover") {
       r.skipped = r.failed; r.incomplete = r.problems;
+      if (r.shared) lines.push(plural(r.shared, "file") + " with the same content as another, stored once, saving " + size(r.shared_bytes) + "; listed in Recovery report.txt");
       if (r.unavailable.length) lines.push(plural(r.unavailable.length, "item") + " not in the backup or unreadable; listed in Recovery report.txt");
     }
     if (r.skipped.length) lines.push("", "Not " + verb.toLowerCase() + "ed (" + r.skipped.length + "):", ...r.skipped.map(s => "– " + s.join(": ")));
